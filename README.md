@@ -274,6 +274,18 @@ or `Ctrl+A` → add → tool → label → tick **Local**. ccr creates the accou
   - Ollama's cloud is off, in its settings (`OLLAMA_NO_CLOUD=1`, or `"disable_ollama_cloud": true` in `~/.ollama/server.json`) and on the running server, which must refuse a cloud model. Otherwise a model picked inside the session (`/model something:cloud`) would reach ollama.com. For another computer's Ollama only that answer can be checked: while its cloud is on, the made-up name of the check reaches ollama.com;
   - the account's dir still points at Ollama;
   - the model is installed and is not a cloud one.
+
+  Since 0.103, when the account's dir is not on this computer yet (`ccr.json` comes from another one) or no longer points at Ollama, ccr sets it up there and then, as `-AddAccount <label> -Local` (or `-Ollama <address>`) would, instead of stopping with that command. `-WhatIf` / `--dry-run` only reports it.
+- **Models imported from Hugging Face** (`hf.co/...`, or `ollama create` from a GGUF) may run on the GGUF's own chat template instead of one of Ollama's built-in renderers. Some of those templates accept only some reasoning efforts. Ollama passes Claude Code's `high`, `xhigh` and `max` on as `high`, and Qwen 3.8's template (low, medium and xhigh only) then fails every request with `500 ... raise_exception('Unexpected reasoning effort ...')`. The fix is to give the model the renderer and parser of its family, the ones `ollama show --modelfile <the library model>` lists (for Qwen 3.8, `qwen3.8:27b`):
+
+  ```text
+  # Modelfile, then: ollama create <the imported model> -f Modelfile
+  FROM <the imported model>
+  RENDERER qwen3.8
+  PARSER qwen3.5
+  ```
+
+  The weights are not copied, and every effort works afterwards, tool calls included (checked with Ollama 0.40.19).
 - **How the dir keeps the tools local**, even when started by hand:
   - **Claude:** its `settings.json` sets `ANTHROPIC_BASE_URL` to Ollama and turns off non-essential traffic, the auto-updater, error reporting and claude.ai MCP servers. ccr passes the file again with `--settings`, so a project's own `.claude/settings*.json` cannot redirect it.
   - **WebFetch works**: the page is downloaded from this computer and read by the local model. `skipWebFetchPreflight` keeps claude from first sending the site's name to Anthropic for a blocklist check. **WebSearch is denied**: the model provider runs it on its own servers, and Ollama has no search engine.

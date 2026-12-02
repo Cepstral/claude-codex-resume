@@ -763,13 +763,22 @@ function Get-CcrLocalPinProblem([string]$Tool, [string]$Dir, [string]$Url = $scr
 # '' when a conversation of a local account may start now with this model,
 # else the reason and the fix. Model '' checks everything but the model.
 # -Refresh asks Ollama again instead of using what it said earlier this run.
+# An account whose dir is not on this PC yet (ccr.json comes from another
+# one), or no longer points at Ollama, is set up right here - what its fix,
+# -AddAccount <label> -Local, would do - except under -WhatIf.
 function Get-CcrLocalProblem([string]$Tool, [object]$Root, [string]$Model, [switch]$Refresh) {
     $fix = Get-CcrLocalFix $Tool $Root
     $url = if ("$($Root.OllamaUrl)") { "$($Root.OllamaUrl)" } else { $script:CcrOllamaUrl }
     $here = $url -eq $script:CcrOllamaUrl
     if (Test-CcrSyncedPath $Root.Path) { return "ccr: the local $Tool account '$($Root.Label)' has its dir in a synced folder ($($Root.Path)) - a local account's dir must stay on this PC: change it in $($script:CcrConfigPath)" }
-    if (-not (Test-Path -LiteralPath $Root.Path -PathType Container)) { return "ccr: the local $Tool account '$($Root.Label)' is not on this PC - $($Root.Path) does not exist. Fix: $fix" }
-    $pin = Get-CcrLocalPinProblem $Tool $Root.Path $url
+    $missing = -not (Test-Path -LiteralPath $Root.Path -PathType Container)
+    $pin = if ($missing) { '' } else { Get-CcrLocalPinProblem $Tool $Root.Path $url }
+    if (($missing -or $pin) -and -not $WhatIfPreference) {
+        try { Set-CcrLocalPin $Tool $Root.Path $url } catch { return "$($_.Exception.Message)" }
+        $missing = -not (Test-Path -LiteralPath $Root.Path -PathType Container)
+        $pin = if ($missing) { '' } else { Get-CcrLocalPinProblem $Tool $Root.Path $url }
+    }
+    if ($missing) { return "ccr: the local $Tool account '$($Root.Label)' is not on this PC - $($Root.Path) does not exist. Fix: $fix" }
     if ($pin) { return "ccr: local $Tool account '$($Root.Label)': $pin. Fix: $fix (points it at Ollama again)" }
     $st = Get-CcrOllamaState $url -Refresh:$Refresh
     if (-not $st.Answers) {

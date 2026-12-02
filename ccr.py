@@ -1009,19 +1009,30 @@ def set_local_pin(tool: str, d: str, url: str = OLLAMA_URL):
     add_local_waits(tool, d)
 
 
-def local_problem(tool: str, root, model: str, refresh: bool = False) -> str:
+def local_problem(tool: str, root, model: str, refresh: bool = False, repair: bool = False) -> str:
     """'' when a conversation of a local account may start now with this
     model, else the reason and the fix. model '' checks all but the model.
-    refresh asks Ollama again instead of using what it said earlier."""
+    refresh asks Ollama again instead of using what it said earlier.
+    repair: an account whose dir is not on this computer yet (ccr.json comes
+    from another one), or no longer points at Ollama, is set up right here -
+    what its fix, --add-account <label> --local, would do. Off for a dry run."""
     fix = local_fix(tool, root)
     url = getattr(root, "ollama_url", "") or OLLAMA_URL
     here = url == OLLAMA_URL
     if synced_path(root.path):
         return (f"ccr: the local {tool} account '{root.label}' has its dir in a synced folder ({root.path}) - a local "
                 f"account's dir must stay on this computer: change it in {CONFIG_PATH}")
-    if not os.path.isdir(root.path):
+    missing = not os.path.isdir(root.path)
+    pin = "" if missing else local_pin_problem(tool, root.path, url)
+    if (missing or pin) and repair:
+        try:
+            set_local_pin(tool, root.path, url)
+        except (OSError, RuntimeError) as e:
+            return str(e)
+        missing = not os.path.isdir(root.path)
+        pin = "" if missing else local_pin_problem(tool, root.path, url)
+    if missing:
         return f"ccr: the local {tool} account '{root.label}' is not on this computer - {root.path} does not exist. Fix: {fix}"
-    pin = local_pin_problem(tool, root.path, url)
     if pin:
         return f"ccr: local {tool} account '{root.label}': {pin}. Fix: {fix} (points it at Ollama again)"
     st = ollama_state(refresh=refresh, url=url)
@@ -4606,7 +4617,7 @@ def choose_effort(tool: str, choices: list, cfg: dict, model: str, title: str, b
     return levels[i - 1] if i else ""
 
 
-def launch_options(picked: list, ctx):
+def launch_options(picked: list, ctx, dry: bool = False):
     """Ctrl-E: a model and an effort for the rows about to be resumed - the
     PowerShell picker's Shift+Enter page, as fzf menus: model, then effort,
     for each tool in the selection. Both start at "no override" (no flag,
@@ -4623,7 +4634,8 @@ def launch_options(picked: list, ctx):
         title = (f"{BOLD}Resume with a model{RESET}  {TOOL_COLOR[tool]}{tool}{RESET} {MAGENTA}{label}{RESET} "
                  f"{DIM}(local, Ollama on {ollama_place(lr.ollama_url if lr else OLLAMA_URL)}) · "
                  f"{n} conversation{'' if n == 1 else 's'}{RESET}")
-        model = choose_ollama_model(tool, label, title, "back to the list", none_note="the model it last ran with")
+        model = choose_ollama_model(tool, label, title, "back to the list", none_note="the model it last ran with",
+                                    dry=dry)
         if model is None:
             return None
         out[key] = (model, "")
@@ -4656,14 +4668,14 @@ def launch_key(s) -> str:
 
 
 def choose_ollama_model(tool: str, label: str, title: str, back: str = "back", none_note: str = None,
-                        current: str = ""):
+                        current: str = "", dry: bool = False):
     """The models installed in the account's Ollama, cloud ones left out,
     as an fzf menu, the one picked last time first. With none_note a first
     row keeps the conversation's own model (''). After a check of the
     account and Ollama: a notice instead when something is wrong. Returns
     the model, '' or None on Esc."""
     root = next((r for r in get_roots(tool) if r.local and r.label == label), None)
-    bad = local_problem(tool, root, "", refresh=True) if root else f"ccr: no local {tool} account '{label}'"
+    bad = local_problem(tool, root, "", refresh=True, repair=not dry) if root else f"ccr: no local {tool} account '{label}'"
     if bad:
         print(bad, file=sys.stderr)
         pause()
@@ -4829,7 +4841,7 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
             lroot = move_to or own
             bad = (f"ccr: the local account '{s.root}' is no longer in ccr.json" if not lroot
                    else "ccr: no model found in the transcript - Ctrl-E picks one" if not model
-                   else local_problem(s.tool, lroot, model, refresh=True))
+                   else local_problem(s.tool, lroot, model, refresh=True, repair=not dry))
             if bad:
                 print(f"{bad}   '{s.title}' skipped{', not moved' if move_to else ''}.", file=sys.stderr)
                 continue
@@ -5158,10 +5170,11 @@ def _new_in_folder(folder: str, sessions: list, initial_name: str, dry: bool, ct
         # checked again right before the start; what the agent writes in a
         # synced folder syncs.
         model = choose_ollama_model(tool, root.label, f"{BOLD}model for the local {tool} account "
-                                    f"'{root.label}'{RESET} {DIM}· Ollama on {ollama_place(root.ollama_url)}{RESET}")
+                                    f"'{root.label}'{RESET} {DIM}· Ollama on {ollama_place(root.ollama_url)}{RESET}",
+                                    dry=dry)
         if not model:
             return "tool"
-        bad = local_problem(tool, root, model, refresh=True)
+        bad = local_problem(tool, root, model, refresh=True, repair=not dry)
         if bad:
             print(bad, file=sys.stderr)
             return False
@@ -7743,7 +7756,7 @@ def main():
                     continue
                 if not confirm_picked_open(picked, a.dry_run):
                     continue
-                opts = launch_options(picked, ctx)
+                opts = launch_options(picked, ctx, a.dry_run)
                 if opts is None:
                     continue
                 for x in picked:
