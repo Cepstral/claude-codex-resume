@@ -18,6 +18,7 @@ import ctypes
 import json
 import math
 import os
+import platform
 import queue
 import re
 import shlex
@@ -39,7 +40,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.103"
+VERSION = "0.104"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -563,6 +564,227 @@ def save_config(cfg: dict):
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
 
+# ----------------------------------------------------------------------------
+# settings (Ctrl-S, --settings) and the debug log (v0.104)
+# ----------------------------------------------------------------------------
+# The settings page is built from this table, and the PowerShell version has
+# the same one ($CcrSettings). key = the ccr.json key, so a setting goes
+# wherever ccr.json goes (a synced folder: every computer that syncs it).
+# type: bool only, for now.
+SETTINGS = [
+    {"key": "debugLog", "name": "Debug log", "type": "bool", "default": False,
+     "text": "ccr writes down what it does, one line each, to find out later what went wrong: the start, the lists "
+             "it reads, the checks and repairs of the local accounts, the commands it runs, installs, updates, "
+             "deletes, moves and the errors it goes on after. Never the text of a conversation, and for a local "
+             "account (Ollama) not even its title, folder or command."},
+]
+# The debug log: on while ccr.json "debugLog" is true (Ctrl-S), or for one
+# run with CCR_DEBUG=1. One file per computer and day in logs next to
+# ccr.json - it syncs where ccr.json syncs, and two computers never write the
+# same file - kept LOG_DAYS days. Off, nothing is written. One JSON object
+# per line: t, pid, v, ed (py / ps), area, ev, then the details; err and at
+# for an error ccr went on after. The PowerShell version writes the same lines.
+LOG_DAYS = 14
+LOG_PATH = None
+RUN_T0 = time.monotonic()
+
+
+def get_setting(key: str):
+    d = next((s for s in SETTINGS if s["key"] == key), None)
+    v = (load_config() or {}).get(key)
+    if v is not None:
+        return v is True if d and d["type"] == "bool" else v
+    return d["default"] if d else None
+
+
+def set_setting(key: str, value):
+    """Into ccr.json, the other keys as they are (one that does not parse is
+    never overwritten: save_config raises)."""
+    cfg = load_config() or {}
+    cfg[key] = value
+    save_config(cfg)
+
+
+def log_dir() -> Path:
+    return CONFIG_PATH.parent / "logs"
+
+
+def log_pc() -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", socket.gethostname().split(".")[0] or "pc")
+
+
+def log_file() -> Path:
+    """This computer's file of today, whether the log is on or not."""
+    return log_dir() / f"ccr-{log_pc()}-{datetime.now().strftime('%Y-%m-%d')}.log"
+
+
+def debug_env() -> bool:
+    v = os.environ.get("CCR_DEBUG", "")
+    return bool(v) and v.lower() not in ("0", "false", "off", "no")
+
+
+def init_log(dry: bool = False):
+    """At every start, and after Ctrl-S: is the log on? The files older than
+    LOG_DAYS days go either way, the other computers' too."""
+    global LOG_PATH
+    LOG_PATH = None
+    d = log_dir()
+    if not dry and d.is_dir():
+        cut = (datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=LOG_DAYS)).timestamp()
+        for f in d.glob("ccr-*.log"):
+            try:
+                if f.stat().st_mtime < cut:
+                    f.unlink()
+            except OSError:
+                pass
+    if debug_env() or get_setting("debugLog"):
+        LOG_PATH = log_file()
+
+
+def log(area: str, ev: str, data: dict = None, s=None, err=None):
+    """One line of the log. s: a conversation as tool, account and id, plus
+    its title and folder unless it belongs to a local account (Ollama: what is
+    local stays local). err: an error ccr went on after, and where."""
+    if not LOG_PATH:
+        return
+    try:
+        o = {"t": datetime.now().astimezone().isoformat(timespec="milliseconds"), "pid": os.getpid(), "v": VERSION,
+             "ed": "py", "area": area, "ev": ev}
+        if s is not None:
+            o.update(tool=s.tool, acct=s.root or "", id=s.id)
+            if s.local:
+                o["local"] = True
+            else:
+                o.update(title=s.title or "", cwd=s.cwd or "")
+        for k in sorted(data or {}):   # sorted: the same order as the PowerShell version
+            o[k] = data[k]
+        if err is not None:
+            o["err"] = str(err)
+            tb = getattr(err, "__traceback__", None)
+            if tb is not None:
+                while tb.tb_next:
+                    tb = tb.tb_next
+                o["at"] = f"{tb.tb_frame.f_code.co_name}, {Path(tb.tb_frame.f_code.co_filename).name}: line {tb.tb_lineno}"
+        line = json.dumps(o, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(4):   # several ccr at once (tabs, a MAP): the file may be busy for a moment
+            try:
+                with open(LOG_PATH, "a", encoding="utf-8") as f:
+                    f.write(line)
+                break
+            except OSError:
+                time.sleep(0.025)
+    except Exception:
+        pass
+
+
+def log_root(r) -> str:
+    """An account in the log: label (* = the default), local and where, its dir."""
+    where = f" (local, {r.ollama_url or OLLAMA_URL})" if r.local else ""
+    return f"{r.label or 'default'}{'*' if r.default else ''}{where} = {r.path}"
+
+
+def open_folder(d):
+    try:
+        if os.name == "nt":
+            os.startfile(str(d))
+        elif sys.platform == "darwin":
+            subprocess.run(["open", str(d)])
+        else:
+            subprocess.run(["xdg-open", str(d)], stderr=subprocess.DEVNULL)
+    except OSError as e:
+        print(f"ccr: cannot open {d} ({e})", file=sys.stderr)
+        pause("(Enter to continue)")
+
+
+def settings_page(dry: bool):
+    """Ctrl-S in the picker, or --settings: one row per setting of SETTINGS
+    (its explanation in the preview); Enter changes the highlighted one,
+    Ctrl-O opens the folder of the log, Esc goes back."""
+    while True:
+        rows = []
+        for st in SETTINGS:
+            val = f"{GREEN}on{RESET} " if get_setting(st["key"]) else "off"
+            rows.append(f"{st['key']}\t  {st['name']:<16} {val}\t{st['text']}")
+        head = [hint(("Enter", "change"), ("Ctrl-O", "open the log folder"), ("Esc", "back"),
+                     tail="saved in ccr.json: every computer that syncs it has the same ones"),
+                f"{DIM}log file   {fmt_cwd(str(log_file()), 70)}  ·  one file per computer and day, kept {LOG_DAYS} "
+                f"days; ccr --log shows the last lines{RESET}",
+                f"{DIM}saved in   {fmt_cwd(str(CONFIG_PATH), 70)}{RESET}"]
+        if debug_env():
+            head.append(f"{YELLOW}the debug log is on for this run anyway: CCR_DEBUG is set{RESET}")
+        res = run_fzf(rows, "\n".join(head), multi=False, prompt="settings> ", expect=["ctrl-o"])
+        if not res or not res[1]:
+            return
+        key, ids = res
+        if key == "ctrl-o":
+            d = log_dir()
+            if not d.is_dir():
+                print(f"{YELLOW}ccr: no log yet - with the debug log on, ccr writes it in {d}{RESET}")
+                pause("(Enter to continue)")
+            else:
+                open_folder(d)
+            continue
+        st = next((x for x in SETTINGS if x["key"] == ids[0]), None)
+        if not st:
+            continue
+        new = not get_setting(st["key"])
+        if dry:
+            print(f"{YELLOW}dry-run: would turn '{st['name']}' {'on' if new else 'off'} in ccr.json.{RESET}")
+            pause("(Enter to continue)")
+            continue
+        if not new:
+            log("settings", "set", {"key": st["key"], "value": new})   # the last line before it stops
+        try:
+            set_setting(st["key"], new)
+        except Exception as e:
+            print(f"{RED}{e}{RESET}")
+            pause("(Enter to continue)")
+            continue
+        if st["key"] == "debugLog":
+            init_log()
+        if new:
+            log("settings", "set", {"key": st["key"], "value": new})
+
+
+def fmt_log_line(line: str) -> str:
+    """A line of the log for reading: the time, process, edition and version,
+    area and event, then the details as name=value."""
+    try:
+        j = json.loads(line)
+    except ValueError:
+        return line.rstrip("\n")
+    t = str(j.get("t", ""))
+    m = re.search(r"T(\d\d:\d\d:\d\d(\.\d+)?)", t)
+    rest = "  ".join(f"{k}={v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, separators=(',', ':'))}"
+                     for k, v in j.items() if k not in ("t", "pid", "v", "ed", "area", "ev"))
+    return f"{m.group(1) if m else t}  {j.get('pid')} {j.get('ed')} v{j.get('v')}  {j.get('area')} {j.get('ev')}  {rest}".rstrip()
+
+
+def show_log(lines: int = 40):
+    """--log: on or off, the files (every computer's), and the last lines of
+    this computer's latest file."""
+    on = bool(LOG_PATH)
+    print(f"ccr: the debug log is {'on' if on else 'off'}{' for this run (CCR_DEBUG)' if debug_env() else ''} - "
+          f"Ctrl-S in the picker, or ccr --settings, turns it {'off' if on else 'on'}.")
+    d = log_dir()
+    files = sorted(d.glob("ccr-*.log"), key=lambda f: f.stat().st_mtime, reverse=True) if d.is_dir() else []
+    if not files:
+        print(f"ccr: no log files in {d}.")
+        return
+    print(f"ccr: {len(files)} file(s) in {d}")
+    for f in files[:8]:
+        st = f.stat()
+        print(f"  {datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M')}  {-(-st.st_size // 1024):>6} KB  {f.name}")
+    show = next((f for f in files if f.name.lower().startswith(f"ccr-{log_pc()}-".lower())), files[0])
+    print(f"\nccr: the last {lines} lines of {show.name}:")
+    try:
+        for ln in show.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]:
+            print(fmt_log_line(ln))
+    except OSError as e:
+        print(f"ccr: cannot read {show} ({e})", file=sys.stderr)
+
+
 def get_roots(tool: str) -> list:
     """All config dirs ccr should scan for one tool. One account (no
     ccr.json, or no entry for the tool): a single unlabeled root = the
@@ -1010,6 +1232,15 @@ def set_local_pin(tool: str, d: str, url: str = OLLAMA_URL):
 
 
 def local_problem(tool: str, root, model: str, refresh: bool = False, repair: bool = False) -> str:
+    """local_problem_now, and every check goes into the debug log (v0.104):
+    what, and the answer."""
+    r = local_problem_now(tool, root, model, refresh, repair)
+    log("local", "check", {"tool": tool, "acct": root.label, "url": getattr(root, "ollama_url", "") or OLLAMA_URL,
+                           "model": model, "result": r or "ok"})
+    return r
+
+
+def local_problem_now(tool: str, root, model: str, refresh: bool = False, repair: bool = False) -> str:
     """'' when a conversation of a local account may start now with this
     model, else the reason and the fix. model '' checks all but the model.
     refresh asks Ollama again instead of using what it said earlier.
@@ -1025,9 +1256,11 @@ def local_problem(tool: str, root, model: str, refresh: bool = False, repair: bo
     missing = not os.path.isdir(root.path)
     pin = "" if missing else local_pin_problem(tool, root.path, url)
     if (missing or pin) and repair:
+        log("local", "repair", {"tool": tool, "acct": root.label, "why": f"{root.path} missing" if missing else pin})
         try:
             set_local_pin(tool, root.path, url)
         except (OSError, RuntimeError) as e:
+            log("local", "repair-failed", {"tool": tool, "acct": root.label}, err=e)
             return str(e)
         missing = not os.path.isdir(root.path)
         pin = "" if missing else local_pin_problem(tool, root.path, url)
@@ -1695,6 +1928,7 @@ def move_session_to_root(s: Session, target: Root) -> str:
         if name:
             add_codex_index_name(target.path, s.id, name)
     except Exception as e:
+        log("move", "name-lost", {"id": s.id}, err=e)
         if os.environ.get("CCR_DEBUG"):
             print(f"ccr: thread name of {s.id} not carried over: {e}", file=sys.stderr)
     return str(dst)
@@ -1812,6 +2046,7 @@ def claude_sessions(root: Root = None, files: list = None) -> list:
             if s:
                 out.append(s)
         except Exception as e:
+            log("list", "skip-file", {"tool": "claude", "acct": root.label if root else "", "file": Path(f).name}, err=e)
             if os.environ.get("CCR_DEBUG"):
                 print(f"ccr: skipping {f}: {e}", file=sys.stderr)
     mark_cleared(out)
@@ -2048,6 +2283,7 @@ def codex_title_map(root_path: str) -> dict:
                 finally:
                     con.close()
     except Exception as e:
+        log("codex", "titles-unread", err=e)
         if os.environ.get("CCR_DEBUG"):
             print(f"ccr: codex title overlay unavailable: {e}", file=sys.stderr)
     local_idx = root / "session_index.jsonl"
@@ -2083,6 +2319,7 @@ def codex_title_map(root_path: str) -> dict:
                 with open(local_idx, "a", encoding="utf-8", newline="\n") as f:
                     f.write("\n".join(inn) + "\n")
         except OSError as e:
+            log("codex", "names-unshared", err=e)
             if os.environ.get("CCR_DEBUG"):
                 print(f"ccr: codex names not shared: {e}", file=sys.stderr)
     return m
@@ -2392,6 +2629,7 @@ def agy_title_args(write: bool) -> list:
         except ValueError:
             j = None
         if (isinstance(j, dict) and "title" in j) or (not isinstance(j, dict) and re.search(r'"title"\s*:', raw)):
+            log("agy", "title", {"result": f"agy's own title command, in {own}"})
             return []
     if os.name == "nt":
         if not shutil.which("pwsh"):
@@ -2406,8 +2644,10 @@ def agy_title_args(write: bool) -> list:
             if not path.is_file() or path.read_text(encoding="utf-8") != data:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(data, encoding="utf-8")
-        except OSError:
+        except OSError as e:
+            log("agy", "title-failed", {"file": str(path)}, err=e)
             return []
+    log("agy", "title", {"result": "ccr names the tab", "file": str(path)})
     return ["--settings", str(path)]
 
 
@@ -2435,10 +2675,12 @@ def agy_sessions(running: dict = None) -> list:
             "SELECT conversation_id FROM conversation_parents",
             "SELECT conversation_id, substr(user_body, 1, 400) FROM conversations_fts WHERE chunk_index = 0"])
     except Exception as e:
+        log("agy", "unreadable", err=e)
         if os.environ.get("CCR_DEBUG"):
             print(f"ccr: agy's index is unreadable: {e}", file=sys.stderr)
         return []
     if sums is None and heads is None:
+        log("agy", "no-tables")
         if os.environ.get("CCR_DEBUG"):
             print("ccr: agy's index has neither conversation_summaries nor conversations_fts - a newer agy? "
                   "(docs/agy.md)", file=sys.stderr)
@@ -2477,6 +2719,7 @@ def agy_sessions(running: dict = None) -> list:
                            running=cid in running, pid=running.get(cid), source=str(db),
                            parts=[str(db), str(db) + "-wal", str(db) + "-shm"],
                            root="", root_path=str(root), local=False, archived=False))
+    log("agy", "list", {"summaries": len(sums or []), "indexed": len(heads or []), "skipped": len(skip), "rows": len(out)})
     return out
 
 
@@ -3241,6 +3484,8 @@ def picker_guide(ctx, lim=None, width: int = 0) -> list:
         ]),
         ("Managing", [
             ("Ctrl-A", "accounts: add one, log in, copy settings, remove, turn multi-account mode off"),
+            ("Ctrl-S", "settings, saved in ccr.json: for now the debug log, on or off (ccr --settings; ccr --log "
+                       "shows the last lines)"),
             ("Ctrl-F", "find the window of the running conversation of the highlighted row: it comes to the front "
                        "with its tab selected, and it blinks (iTerm2, Terminal.app, tmux)"),
             ("Ctrl-X", "close the running conversation of the highlighted row (it is kept)"),
@@ -3293,7 +3538,7 @@ def picker_hint(ctx: Ctx, upd_note: str = "", lim: Limits = None) -> str:
     lines += account_table(ctx, lim)
     # The essentials; every other key is in the guide (Ctrl-G or F1).
     keys = [("↑↓", "move"), ("Tab", "mark/account" if tab_cycle_on(ctx) else "mark"), ("Enter", "open"), ("Ctrl-N", "new"),
-            ("Ctrl-G/F1", "guide: all the keys"),
+            ("Ctrl-S", "settings"), ("Ctrl-G/F1", "guide: all the keys"),
             ("Esc", "cancel")]
     lines.append(right_align(hint(*keys) + f"{DIM}  ·  type to filter{RESET}", f"{DIM}ccr v{VERSION}{RESET}"))
     return "\n".join(lines)
@@ -3531,6 +3776,7 @@ def run_account_action(act: dict, dry: bool):
         print(f"{YELLOW}dry-run: would {act['action']} {what}"
               f"{' (copying the default account settings)' if act.get('copy') else ''}.{RESET}")
         return
+    log("account", act["action"], {"tool": act.get("tool") or "", "label": act.get("label") or ""})
     try:
         if act["action"] == "add":
             add_account(act["label"], act["tool"], act["copy"])
@@ -3545,6 +3791,7 @@ def run_account_action(act: dict, dry: bool):
         elif act["action"] == "disable":
             disable_multi_account()
     except Exception as e:
+        log("account", "failed", {"action": act["action"], "tool": act.get("tool") or "", "label": act.get("label") or ""}, err=e)
         print(f"ccr: {act['action']} failed: {e}", file=sys.stderr)
 
 
@@ -3662,6 +3909,7 @@ def session_usage(s: Session, since: datetime):
         try:
             (read_claude_usage if s.tool == "claude" else read_codex_usage)(p, since, u)
         except Exception as e:
+            log("usage", "unreadable", {"file": Path(p).name}, err=e)
             if os.environ.get("CCR_DEBUG"):
                 print(f"ccr: usage of {p} unreadable: {e}", file=sys.stderr)
     return u if u.turns else None
@@ -4408,8 +4656,11 @@ def run_install(tool: str, dry: bool) -> bool:
     before = tool_install(tool)
     plan = install_plan(before)
     if plan["kind"] == "none":
+        log("install", "none", {"tool": tool, "why": plan["note"]})
         print(f"{YELLOW}ccr: {plan['note']}{RESET}", file=sys.stderr)
         return False
+    log("install", "start", {"tool": tool, "runs": plan["text"], "dry": dry,
+                             "was": f"{tool} {before['version']} ({before['method']})" if before["method"] else f"{tool} (not installed)"})
     if dry:
         print(f"dry-run: would run  {plan['text']}   ({tool}: {before['version'] + ' ' + before['method'] if before['method'] else 'not installed'})")
         return True
@@ -4425,12 +4676,15 @@ def run_install(tool: str, dry: bool) -> bool:
     try:
         code = subprocess.run([exe] + argv[1:], env=env).returncode
     except OSError as e:
+        log("install", "failed", {"tool": tool}, err=e)
         print(f"ccr: cannot run {argv[0]}: {e}", file=sys.stderr)
         return False
     lb = HOME / ".local" / "bin"
     if tool == "claude" and os.name == "nt" and (lb / "claude.exe").is_file() and add_user_path(str(lb)):
         print(f"{YELLOW}ccr: {lb} added to your PATH (claude's installer does not add it) - new windows find claude{RESET}")
     after = tool_install(tool)
+    log("install", "done", {"tool": tool, "exit": code,
+                            "now": f"{after['version']} {after['method']}" if after["path"] else "not found"})
     if after["path"]:
         was = f" (was {before['version']})" if before["version"] and after["version"] and before["version"] != after["version"] else ""
         print(f"{GREEN}ccr: {tool} {after['version']} is ready{was} - {fmt_cwd(after['path'], 60)}{RESET}")
@@ -4855,10 +5109,12 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
     for s in picked:
         if not (AGY_ID_RE if s.tool == "agy" else UUID_RE).match(s.id):
             print(f"ccr: skipping '{s.title}' - unexpected session id", file=sys.stderr)
+            log("launch", "skip", {"why": "unexpected session id"}, s=s)
             continue
         if s.tool == "agy" and s.fork_name:
             print(f"ccr: '{s.title}' - agy makes a copy only from inside the conversation (/fork); skipped",
                   file=sys.stderr)
+            log("launch", "skip", {"why": "agy copies only from inside (/fork)"}, s=s)
             continue
         # Desktop-app threads go back to the app, not to a terminal tab. The
         # app reads the default dir and cannot be given one per launch, so
@@ -4880,6 +5136,7 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
         if not tool_path(s.tool):
             print(f"ccr: skipping '{s.tool} · {s.title}' - {s.tool} is not installed on this computer "
                   f"(ccr --install {s.tool}, or Ctrl-T in the picker)", file=sys.stderr)
+            log("launch", "skip", {"why": f"{s.tool} is not installed"}, s=s)
             continue
         cwd = s.cwd
         if not cwd or not Path(cwd).is_dir():
@@ -4888,6 +5145,7 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
             if s.tool != "codex":
                 print(f"ccr: skipping '{s.tool} · {s.title}' - recorded folder no longer exists: {cwd}",
                       file=sys.stderr)
+                log("launch", "skip", {"why": "the recorded folder no longer exists"}, s=s)
                 continue
             print(f"ccr: 'codex · {s.title}' - recorded folder missing ({cwd}), starting in {HOME}",
                   file=sys.stderr)
@@ -4906,18 +5164,22 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
             if move_to and bool(move_to.local) != bool(s.local):
                 print(f"ccr: '{s.title}' - conversations never move between a local account (Ollama) and one that "
                       "talks to a cloud; skipped", file=sys.stderr)
+                log("launch", "skip", {"why": f"local and cloud accounts never mix ({tgt})"}, s=s)
                 continue
             if not move_to:
                 print(f"ccr: no {s.tool} dir for account '{tgt}' - '{s.title}' stays under '{s.root}'", file=sys.stderr)
             elif s.running:
                 print(f"ccr: '{s.title}' is running - close it before moving it to '{tgt}'; skipped", file=sys.stderr)
+                log("launch", "skip", {"why": f"running, not moved to {tgt}"}, s=s)
                 continue
             elif s.running_on:
                 print(f"ccr: '{s.title}' is open on {s.running_on} - close it there before moving it to '{tgt}'; skipped",
                       file=sys.stderr)
+                log("launch", "skip", {"why": f"open on {s.running_on}, not moved to {tgt}"}, s=s)
                 continue
             elif not s.local and account_missing(s.tool, move_to):
                 print(f"{account_missing(s.tool, move_to)}   '{s.title}' skipped, not moved.", file=sys.stderr)
+                log("launch", "skip", {"why": account_missing(s.tool, move_to)}, s=s)
                 continue
             else:
                 root_path = move_to.path
@@ -4938,6 +5200,7 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
                    else local_problem(s.tool, lroot, model, refresh=True, repair=not dry))
             if bad:
                 print(f"{bad}   '{s.title}' skipped{', not moved' if move_to else ''}.", file=sys.stderr)
+                log("launch", "skip", {"why": bad}, s=s)
                 continue
             # Moving it where it travels further than before: from its next
             # turn the whole conversation goes there, so ask first.
@@ -4949,13 +5212,16 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
                     ans = ask("Move it? [y/N] ")
                     if not ans or ans.strip().lower() not in ("y", "yes"):
                         print(f"ccr: '{s.title}' not moved, not opened.")
+                        log("launch", "skip", {"why": f"the move to {move_to.label} was declined"}, s=s)
                         continue
             if not dry:
                 add_local_waits(s.tool, lroot.path)
             argv = resume_argv(s, local=True) + local_args(s.tool, lroot.path, model, lroot.ollama_url or OLLAMA_URL)
             extra = local_env(s.tool, model)
-        launch_list.append({"s": s, "cwd": cwd, "argv": argv, "root_path": root_path, "move_to": move_to, "env": extra})
+        launch_list.append({"s": s, "cwd": cwd, "argv": argv, "root_path": root_path, "move_to": move_to, "env": extra,
+                            "model": model if s.local else s.model_override})
     if not app_list and not launch_list:
+        log("launch", "nothing")
         print("ccr: nothing to open.")
         return
     # Archived codex conversations first: codex will not resume (or ccr
@@ -4970,9 +5236,11 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
             unarchive_codex(s)
             print(f"ccr: unarchived '{s.title}'")
         except Exception as ex:
+            log("launch", "unarchive-failed", s=s, err=ex)
             print(f"ccr: could not unarchive '{s.title}': {ex}", file=sys.stderr)
     # Deeplinks first: exec_inline below never returns.
     for s in app_list:
+        log("launch", "open", {"how": "codex app", "dry": dry}, s=s)
         open_in_codex_app(s, opener, dry)
     if app_list and not dry:
         n = len(app_list)
@@ -4992,7 +5260,9 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
         try:
             move_session_to_root(s, m)
             print(f"ccr: moved '{s.title}' to account '{m.label}'")
+            log("launch", "moved", {"to": m.label}, s=s)
         except Exception as ex:
+            log("launch", "move-failed", {"to": m.label}, s=s, err=ex)
             print(f"ccr: could not move '{s.title}' to '{m.label}': {ex} - it opens under '{s.root}' instead",
                   file=sys.stderr)
             e["root_path"], e["move_to"] = s.root_path, None
@@ -5011,6 +5281,7 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
             print(f"ccr: copied '{s.title}' as '{s.fork_name}'")
             e["argv"] = [new_id if a == FORK_ID else a for a in e["argv"]]
         except RuntimeError as ex:
+            log("launch", "copy-failed", s=s, err=ex)
             print(f"ccr: could not copy '{s.title}': {ex}", file=sys.stderr)
             e["failed"] = True
     launch_list = [e for e in launch_list if not e.get("failed")]
@@ -5019,6 +5290,23 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
     # First terminal selection takes over this terminal; the rest open as tabs.
     # (`rest`, not `tabs`: that name is the --tabs flag passed to open_tab.)
     inline, rest = (None, launch_list) if new_window else (launch_list[0], launch_list[1:])
+    # The debug log: every conversation and how it opens - the command too,
+    # except for a local account's. (This edition hands its process over to
+    # the first one, exec: no line when it ends.)
+    for e in launch_list:
+        s = e["s"]
+        d = {"how": "this tab" if e is inline else "new tab", "dry": dry}
+        if e["move_to"]:
+            d["to"] = e["move_to"].label
+        if s.fork_name:
+            d["copy"] = True
+        if e.get("model"):
+            d["model"] = e["model"]
+        if s.effort_override and not s.local:
+            d["effort"] = s.effort_override
+        if not s.local:
+            d["cmd"] = root_prefix(ctx, s.tool, e["root_path"], e["env"]) + " ".join(shlex.quote(x) for x in e["argv"])
+        log("launch", "open", d, s=s)
     for e in rest:
         cmd = root_prefix(ctx, e["s"].tool, e["root_path"], e["env"]) + " ".join(shlex.quote(a) for a in e["argv"])
         if not open_tab(e["cwd"], cmd, new_window, dry, tabs):
@@ -5249,11 +5537,13 @@ def _new_in_folder(folder: str, sessions: list, initial_name: str, dry: bool, ct
         else:
             root = roots[0] if roots else default_root(tool)
     if not tool_path(tool):
+        log("launch", "new-failed", {"tool": tool, "why": f"{tool} is not installed"})
         print(f"ccr: {tool} is not installed on this PC. Fix: ccr --install {tool}   (or Ctrl-T in the picker)",
               file=sys.stderr)
         return False
     miss = account_missing(tool, root) if ctx.root_var(tool) and not (root and root.local) else ""
     if miss:
+        log("launch", "new-failed", {"tool": tool, "acct": root.label if root else "", "why": miss})
         print(miss, file=sys.stderr)
         return False
     argv = ["claude", "--name", name] if (tool == "claude" and name) else [tool]
@@ -5272,6 +5562,7 @@ def _new_in_folder(folder: str, sessions: list, initial_name: str, dry: bool, ct
             return "tool"
         bad = local_problem(tool, root, model, refresh=True, repair=not dry)
         if bad:
+            log("launch", "new-failed", {"tool": tool, "acct": root.label, "local": True, "why": bad})
             print(bad, file=sys.stderr)
             return False
         if not dry:
@@ -5284,6 +5575,12 @@ def _new_in_folder(folder: str, sessions: list, initial_name: str, dry: bool, ct
             if not dry:
                 time.sleep(3)
         set_local_last_model(tool, root.label, model, dry)
+    nd = {"tool": tool, "acct": root.label if root else "", "dry": dry}
+    if root and root.local:
+        nd.update(local=True, model=model)
+    else:
+        nd.update(name=name, cwd=folder, cmd=root_prefix(ctx, tool, rp, extra) + " ".join(shlex.quote(x) for x in argv))
+    log("launch", "new", nd)
     exec_inline(folder, argv, f"{tool} · {name or 'new'}", dry, root_prefix(ctx, tool, rp, extra),
                 root_env(ctx, tool, rp, extra))
     return True
@@ -6045,6 +6342,10 @@ def run_panel(panel: dict, question: str, folder: str, ctx, dry: bool, resume: d
     if not dry and not os.path.isdir(folder):
         print(f"ccr: folder no longer exists: {folder}", file=sys.stderr)
         return False
+    log("panel", "start", {"folder": folder, "resume": bool(resume), "dry": dry,
+                           "agents": [" ".join(x for x in (a.get("tool", "") + (f"@{a['account']}" if a.get("account") else ""),
+                                                            a.get("model") or "", a.get("effort") or "") if x)
+                                      + (" (master)" if a.get("master") else "") for a in panel["agents"]]})
     agents = [a.copy() for a in panel["agents"]]
     n = len(agents)
     if not 2 <= n <= PANEL_MAX_AGENTS:
@@ -7366,6 +7667,7 @@ def auto_update(channel: str, me: str):
     # offline network costs one short timeout per hour, not one per run.
     set_channel_state(channel, checked=now, shell=shell)
     sha = branch_head(branch, 3)
+    log("update", "check", {"channel": channel, "branch": branch, "head": sha or "no answer", "installed": st.get("sha") or ""})
     if not sha or sha == st.get("sha"):
         return None
     target = channel_path(channel, me)
@@ -7377,6 +7679,7 @@ def auto_update(channel: str, me: str):
     loader_suspend()
     print(f"{YELLOW}ccr: auto-updating channel '{channel}' v{had} -> v{new_ver} (branch {branch} @ {sha[:7]})...{RESET}")
     loader_resume()
+    log("update", "auto", {"channel": channel, "from": had, "to": new_ver})
     install_script(src, target)
     set_channel_state(channel, sha=sha)
     return had, new_ver
@@ -7409,6 +7712,7 @@ def list_sessions(tool: str, ctx) -> list:
     for t, r, files, n in work:
         before = LOADER.done if LOADER else 0
         loader_set(f"{t} \u00b7 {r.label or 'default'}")
+        t0, had = time.monotonic(), len(sessions)
         if t == "claude":
             sessions += claude_sessions(r, files)
         elif t == "codex":
@@ -7417,6 +7721,8 @@ def list_sessions(tool: str, ctx) -> list:
             sessions += codex_sessions(r, files, running if n else {})
         elif t == "agy":
             sessions += agy_sessions()
+        log("list", "read", {"tool": t, "acct": "" if t == "agy" else (r.label or ""), "files": n,
+                             "rows": len(sessions) - had, "ms": int((time.monotonic() - t0) * 1000)})
         if LOADER:
             LOADER.done = before + n
     return sessions
@@ -7434,6 +7740,7 @@ PS_FLAGS = {"update": "--update", "channel": "--channel", "root": "--root", "acc
             "new": "--new", "newwindow": "--new-window", "whatif": "--dry-run", "dryrun": "--dry-run",
             "usagehours": "--usage-hours", "usage": "--usage", "tabs": "--tabs", "terminal": "--terminal", "version": "--version",
             "install": "--install", "panel": "--panel", "map": "--panel", "continue": "--continue",
+            "settings": "--settings", "log": "--log",
             "filter": None}
 
 
@@ -7520,6 +7827,10 @@ def main():
                      help="refresh this copy from its own channel (ccr: main, ccrtest: the test branch)")
     upd.add_argument("--channel", choices=["stable", "test"], default="",
                      help="install/refresh the side-by-side copy of that channel (test = ccrtest next to ccr)")
+    ap.add_argument("--settings", action="store_true",
+                    help="the settings page (Ctrl-S in the picker), saved in ccr.json: for now the debug log")
+    ap.add_argument("--log", action="store_true",
+                    help="the debug log: on or off, its files, and the last lines of this computer's")
     ap.add_argument("--version", action="version", version="ccr " + VERSION + " (python)")
     a = ap.parse_args(normalize_argv(sys.argv[1:]))
     if a.panel_watch:
@@ -7539,10 +7850,31 @@ def main():
     if a.usage_hours < 1:
         a.usage_hours = 5
 
+    # The debug log (v0.104): on or off for this run, then its first line (the
+    # filter words are not written down: only how long they are).
+    global RUN_T0
+    RUN_T0 = time.monotonic()
+    init_log(a.dry_run)
+    if a.log:   # not itself written down
+        show_log()
+        return
+    log("run", "start", {"args": [f"{k}={v}" for k, v in vars(a).items() if k != "query" and v != ap.get_default(k)],
+                         "filter": len(query), "dry": a.dry_run, "pc": socket.gethostname(),
+                         "os": platform.platform(), "shell": f"python {platform.python_version()}",
+                         "script": self_path(), "config": str(CONFIG_PATH)})
+    if a.settings:
+        settings_page(a.dry_run)
+        return
+
     if a.update or a.channel:
         me = self_path()
         ch = a.channel or channel_of(me)
-        update_self(ch, channel_path(ch, me), a.dry_run)
+        log("update", "self", {"channel": ch, "target": channel_path(ch, me), "dry": a.dry_run})
+        try:
+            update_self(ch, channel_path(ch, me), a.dry_run)
+        except BaseException as e:
+            log("update", "self-failed", err=e)
+            raise
         return
     # Auto-update (throttled; a message only when something is installed),
     # then run the freshly installed file with the same arguments. The
@@ -7560,6 +7892,7 @@ def main():
         try:
             upd = auto_update(channel_of(me), me)
         except Exception as e:
+            log("update", "auto-failed", err=e)
             loader_suspend()
             print(f"ccr: auto-update failed: {e}", file=sys.stderr)
             loader_resume()
@@ -7592,6 +7925,8 @@ def main():
                    else {"action": "disable"})
             run_account_action(act, True)
             return
+        log("account", "add-local" if a.add_account and (a.local or a.ollama) else "add" if a.add_account
+            else "remove" if a.remove_account else "disable", {"tool": a.tool, "label": a.add_account or a.remove_account})
         try:
             if a.add_account and (a.local or a.ollama):
                 add_local_account(a.add_account, a.tool, a.ollama)
@@ -7602,6 +7937,7 @@ def main():
             else:
                 disable_multi_account()
         except Exception as e:
+            log("account", "failed", err=e)
             sys.exit(str(e))
         return
 
@@ -7609,6 +7945,8 @@ def main():
         loader_start("counting conversations")
         try:
             ctx = Ctx(a.root)
+            log("run", "accounts", {"claude": [log_root(r) for r in ctx.roots("claude", all_=True)],
+                                    "codex": [log_root(r) for r in ctx.roots("codex", all_=True)], "root": a.root})
             sessions = list_sessions(a.tool, ctx)
         finally:
             loader_stop()
@@ -7617,8 +7955,10 @@ def main():
             sys.exit("ccr: no sessions found." + (f" Not installed on this computer: {', '.join(absent)} - "
                                                   f"ccr --install {absent[0]} installs it." if absent else ""))
         sessions.sort(key=lambda s: s.last, reverse=True)
+        found = len(sessions)
         if a.top > 0:
             sessions = sessions[: a.top]
+        log("list", "done", {"rows": found, "shown": len(sessions), "ms": int((time.monotonic() - RUN_T0) * 1000)})
 
         if a.new or a.panel or a.cont:
             # -n: the folder menu (works with no session at all: the "here"
@@ -7674,12 +8014,14 @@ def main():
             lim.port = free_port() if lim.pending and fzf_version() >= (0, 45) else 0
             res = run_fzf(rows, picker_hint(ctx, upd_note, lim), query=query, multi=not tabs,
                           expect=delete_keys() + ["ctrl-n", "ctrl-p", "ctrl-a", "ctrl-k", "ctrl-j", "ctrl-x", "ctrl-e",
-                                                  "ctrl-t", "ctrl-l", "ctrl-g", "f1", "ctrl-f", "ctrl-y", "f5"]
+                                                  "ctrl-t", "ctrl-l", "ctrl-g", "f1", "ctrl-f", "ctrl-y", "f5",
+                                                  "ctrl-s"]
                           + ([] if tabs else ["ctrl-o"]),
                           listen=lim.port, binds=([tabs.bind()] if tabs else []) + esc_bind(), track=bool(tabs),
                           info_cmd=tabs.info_cmd() if tabs else None, state=typed)
             lim.port = 0
             if res is None:
+                log("picker", "cancel")
                 print("ccr: cancelled.")
                 return
             # The typed filter survives a redraw (Ctrl-K, a notice, Del...),
@@ -7692,6 +8034,10 @@ def main():
             here = picked
             if tabs:
                 picked = tabs.read(index, sessions) or here
+            if key == "ctrl-s":
+                # The settings page (v0.104) - for now the debug log.
+                settings_page(a.dry_run)
+                continue
             if key in ("ctrl-g", "f1"):
                 # The guide: every key, the signs on a row, the table on top.
                 # F1 too: on a Mac, Grammarly's AI Chat takes Ctrl-G system-wide.
@@ -7707,6 +8053,7 @@ def main():
                 # does not see the ones started or changed since. Listed from
                 # the top, as after Ctrl-A; the typed filter stays (query).
                 restart = True
+                log("picker", "restart")
                 upd_note = ""
                 continue
             if key == "ctrl-k":
@@ -7745,6 +8092,7 @@ def main():
                     run_install(tool, a.dry_run)
                     pause()
                     restart = True
+                    log("picker", "restart")
                     upd_note = ""
                 continue
             if key == "ctrl-a":
@@ -7756,6 +8104,7 @@ def main():
                     run_account_action(act, a.dry_run)
                     pause()
                     restart = True
+                    log("picker", "restart")
                     upd_note = ""   # the banner is for the first listing only
                 continue
             if key == "ctrl-f":
@@ -7780,6 +8129,7 @@ def main():
                         continue
                     s.fork_name = name.strip() or dflt
                     s.target_root, s.model_override, s.effort_override = None, "", ""
+                    log("picker", "open", {"count": 1})
                     launch([s], a.new_window, a.dry_run, ctx, a.terminal, a.tabs)
                     return
                 continue
@@ -7795,6 +8145,8 @@ def main():
                         print(f"{YELLOW}ccr: '{s.title}' is not running - nothing to close.{RESET}")
                         pause("(Enter to continue)")
                     elif confirm_close(s):
+                        if not a.dry_run:
+                            log("picker", "close", {"proc": s.pid, "kind": s.run_kind}, s=s)
                         if a.dry_run:
                             print(f"dry-run: would close '{s.title}' (pid {s.pid})")
                             pause("(Enter to continue)")
@@ -7827,11 +8179,13 @@ def main():
                         if a.dry_run:
                             print(f"dry-run: would delete '{v.title}'")
                             continue
+                        err = None
                         try:
                             ok = remove_session_data(v)
                         except Exception as e:
-                            ok = False
+                            ok, err = False, e
                             print(f"ccr: delete of '{v.title}' failed: {e}", file=sys.stderr)
+                        log("delete", "done" if ok else "failed", s=v, err=err)
                         if ok:
                             sessions = [s for s in sessions if s.key != v.key]
                             if tabs:
@@ -7857,6 +8211,7 @@ def main():
                     continue
                 for x in picked:
                     x.model_override, x.effort_override = opts.get(launch_key(x), ("", ""))
+                log("picker", "open", {"count": len(picked)})
                 launch(picked, a.new_window, a.dry_run, ctx, a.terminal, a.tabs)
                 return
             if not picked:
@@ -7893,6 +8248,7 @@ def main():
             # two processes would append to the same transcript.
             if not confirm_picked_open(picked, a.dry_run):
                 continue
+            log("picker", "open", {"count": len(picked)})
             launch(picked, a.new_window, a.dry_run, ctx, a.terminal, a.tabs)
             return
 

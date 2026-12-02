@@ -137,6 +137,37 @@ record it in the parity table in `docs/multi-account.md`. Known cases so far:
   (not a restricted-token sandbox). Going on (-Panel -Continue; Ctrl+R on the
   question page, `r` at the Python prompt) resumes both tools' sessions.
 
+## The debug log (v0.104)
+
+`Write-CcrLog` (PowerShell) and `log()` (Python) write one JSON line per
+event to `logs/ccr-<PC>-<date>.log` next to `ccr.json` while ccr.json's
+`debugLog` is true (Ctrl+S) or `CCR_DEBUG=1`. The README says what goes in.
+
+- Every new action, check, repair or swallowed error writes its event, in
+  both editions, with the same `area`, `ev` and field names (the details are
+  sorted by name on both sides, so the lines compare as they are). An empty
+  `catch { }` / `except: pass` that hides a real failure gets a
+  `Write-CcrLog <area> <ev> -Err $_` / `log(area, ev, err=e)`.
+- Never the text of a conversation (prompts, replies, the typed filter).
+  For a local account (Ollama) not even a conversation's title, folder or
+  command: pass the conversation as `-Session $s` / `s=s`, which writes only
+  tool, account and id for a local one, and keep the commands and folders
+  of local starts out of the details. The log sits next to ccr.json, often
+  in a synced folder, and local accounts exist so that nothing of that
+  work leaves the PC.
+- The parity check: the same dry run in both editions with the log on and
+  `CCR_CONFIG` on a copy of ccr.json in a temp folder (the log goes there),
+  the picker stubbed to return the same rows (`Select-CcrSession` in
+  PowerShell; `run_fzf` and `confirm_picked_open` in ccr.py), then the two
+  logs compared event by event: area, ev, the field names, and the values
+  that are not timings, command lines or platform strings. On 2026-12-02
+  (v0.104): 17 events, the same in both, but for the folder of
+  agy-title.json (each edition's state dir).
+- Events only one edition has: `launch exited` (PowerShell: the tool runs
+  as its child, while ccr.py execs it), `sqlite emit-failed` (PowerShell's
+  sqlite helper), `launch open` with `how=codex app` (ccr.py: the Codex
+  desktop app).
+
 ## PowerShell ↔ Python parity (hard rule)
 
 `Resume-CcSessions.ps1` (Windows, pwsh) and `ccr.py` (macOS/Linux, Python +

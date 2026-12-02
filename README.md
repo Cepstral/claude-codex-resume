@@ -159,6 +159,7 @@ The line above the list names only the essentials. **`Ctrl+G`** (or **`F1`**) op
 | [a copy](#a-copy-of-a-conversation) of the highlighted conversation, under a new name | `Ctrl+Y` | `Ctrl-Y` |
 | [MAP](#map-the-multi-agent-panel), the multi-agent panel | `Ctrl+P` | `Ctrl-P` |
 | [accounts page](#several-accounts) | `Ctrl+A` | `Ctrl-A` |
+| [settings](#settings-and-the-debug-log-v0104): for now the debug log | `Ctrl+S` | `Ctrl-S` |
 | open under [another account](#several-accounts) | `Tab` cycles the account of the row | `Tab` cycles it too (fzf 0.39+; older fzf: `Tab` marks, `Ctrl-O` picks the account) |
 | [token usage](#usage-limits-and-token-usage): column / details | `Ctrl+K` / `Ctrl+J` | `Ctrl-K` / `Ctrl-J` |
 | ask the [usage limits](#usage-limits-and-token-usage) again | `Ctrl+L` | `Ctrl-L` |
@@ -346,6 +347,20 @@ Not for a background session (it has no window) or one open on another PC.
 - Claude's installer keeps the `stable` channel when `settings.json` has chosen it. On Windows it puts `claude.exe` in `~\.local\bin` without adding that folder to the PATH, so ccr adds it to the User PATH.
 - Codex's installer is always run with the default account's dir, where it keeps its package.
 - agy's Windows installer passes extra words to `agy install`: `--skip-aliases` keeps it from editing your PowerShell profile. Its macOS / Linux installer takes no options, so it runs as published (it removes old `agy` / `antigravity` aliases from your shell profile).
+
+### Settings and the debug log (v0.104)
+
+`Ctrl+S` (`Ctrl-S` in the fzf picker), or `ccr -Settings` / `--settings`: a page with ccr's settings. They are saved in `ccr.json`, so every PC that syncs `ccr.json` has the same ones. `Enter` changes the highlighted one, `Ctrl+O` opens the folder of the log, `Esc` goes back. For now there is one:
+
+- **Debug log**, off by default. On, ccr writes down what it does, one line per event, to find out later what went wrong: the start (version, arguments, accounts), the lists it reads and how long each took, the checks and repairs of the local accounts, every conversation it opens or skips and why (with the exact command), installs, updates, deletes, moves, and the errors it used to go on after in silence. `CCR_DEBUG=1` turns it on for one run.
+
+Where: in `logs` next to `ccr.json`, one file per PC and day (`ccr-<PC>-<date>.log`). Where `ccr.json` syncs, the logs sync too, and two PCs never write the same file. Files older than 14 days go at the next start, with the log on or off; off, nothing is written.
+
+What never goes in: the text of a conversation, its prompts and replies, and the filter you type (only its length). For a local account (Ollama) not even a conversation's title, folder or command: only tool, account and id.
+
+`ccr -Log` / `--log` says whether the log is on, lists the files (every PC's) and shows the last 40 lines of this PC's, one per event: time, process, edition and version, area and event, then the details.
+
+Each line is a JSON object: `t` (the time), `pid`, `v` (the version), `ed` (`ps` or `py`), `area` and `ev` (the event), then the details, and `err` / `at` for an error and where it came from. Both editions write the same events with the same fields. The PowerShell one also writes how a conversation it started in this tab ended (`launch exited`: exit code and seconds); `ccr.py` hands its process over to the tool (`exec`), so that line does not exist there.
 
 ### agy, the Antigravity CLI (v0.103)
 

@@ -22,7 +22,7 @@
 
 # Shown in the picker hint line; bump on every change so a stale function
 # loaded by an old tab is immediately recognizable.
-$script:CcrVersion = '0.103'
+$script:CcrVersion = '0.104'
 
 # Optional multi-account config: ccr.json next to this file (or the file named
 # by $env:CCR_CONFIG). Captured at load time - $PSScriptRoot is only set while
@@ -767,6 +767,14 @@ function Get-CcrLocalPinProblem([string]$Tool, [string]$Dir, [string]$Url = $scr
 # one), or no longer points at Ollama, is set up right here - what its fix,
 # -AddAccount <label> -Local, would do - except under -WhatIf.
 function Get-CcrLocalProblem([string]$Tool, [object]$Root, [string]$Model, [switch]$Refresh) {
+    $r = Get-CcrLocalProblemNow $Tool $Root $Model -Refresh:$Refresh
+    # Every check goes into the debug log (v0.104): what, and the answer.
+    $url = if ("$($Root.OllamaUrl)") { "$($Root.OllamaUrl)" } else { $script:CcrOllamaUrl }
+    Write-CcrLog local check @{ tool = $Tool; acct = "$($Root.Label)"; url = $url; model = $Model; result = $(if ($r) { $r } else { 'ok' }) }
+    $r
+}
+
+function Get-CcrLocalProblemNow([string]$Tool, [object]$Root, [string]$Model, [switch]$Refresh) {
     $fix = Get-CcrLocalFix $Tool $Root
     $url = if ("$($Root.OllamaUrl)") { "$($Root.OllamaUrl)" } else { $script:CcrOllamaUrl }
     $here = $url -eq $script:CcrOllamaUrl
@@ -774,7 +782,9 @@ function Get-CcrLocalProblem([string]$Tool, [object]$Root, [string]$Model, [swit
     $missing = -not (Test-Path -LiteralPath $Root.Path -PathType Container)
     $pin = if ($missing) { '' } else { Get-CcrLocalPinProblem $Tool $Root.Path $url }
     if (($missing -or $pin) -and -not $WhatIfPreference) {
-        try { Set-CcrLocalPin $Tool $Root.Path $url } catch { return "$($_.Exception.Message)" }
+        Write-CcrLog local repair @{ tool = $Tool; acct = "$($Root.Label)"; why = $(if ($missing) { "$($Root.Path) missing" } else { $pin }) }
+        try { Set-CcrLocalPin $Tool $Root.Path $url }
+        catch { Write-CcrLog local repair-failed @{ tool = $Tool; acct = "$($Root.Label)" } -Err $_; return "$($_.Exception.Message)" }
         $missing = -not (Test-Path -LiteralPath $Root.Path -PathType Container)
         $pin = if ($missing) { '' } else { Get-CcrLocalPinProblem $Tool $Root.Path $url }
     }
@@ -1041,6 +1051,225 @@ function Save-CcrConfig([object]$Config) {
         if ($map -and $map.Value) { foreach ($p in @($map.Value.PSObject.Properties)) { $p.Value = ConvertTo-CcrPortablePath ([string]$p.Value) } }
     }
     $Config | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $script:CcrConfigPath -Encoding utf8NoBOM
+}
+
+# =============================================================================
+#  settings (Ctrl+S, ccr -Settings) and the debug log (v0.104)
+# =============================================================================
+
+# The settings page is built from this table, and ccr.py has the same one
+# (SETTINGS). Key = the ccr.json key, so a setting goes wherever ccr.json
+# goes (a synced folder: every PC that syncs it). Type: bool only, for now.
+$script:CcrSettings = @(
+    [pscustomobject]@{
+        Key = 'debugLog'; Name = 'Debug log'; Type = 'bool'; Default = $false
+        Text = 'ccr writes down what it does, one line each, to find out later what went wrong: the start, the lists it reads, the checks and repairs of the local accounts, the commands it runs, installs, updates, deletes, moves and the errors it goes on after. Never the text of a conversation, and for a local account (Ollama) not even its title, folder or command.'
+    }
+)
+
+# The debug log: on while ccr.json "debugLog" is true (Ctrl+S), or for one
+# run with CCR_DEBUG=1. One file per PC and day in logs next to ccr.json -
+# it syncs where ccr.json syncs, and two PCs never write the same file -
+# kept $CcrLogDays days. Off, nothing is written. One JSON object per line:
+# t, pid, v, ed (ps / py), area, ev, then the details; err and at for an
+# error ccr went on after. ccr.py writes the same lines.
+$script:CcrLogDays = 14
+$script:CcrLogPath = $null
+
+function Get-CcrSetting([string]$Key) {
+    $def = @($script:CcrSettings | Where-Object Key -eq $Key)[0]
+    $cfg = Get-CcrConfig
+    if ($cfg -and $cfg.PSObject.Properties[$Key] -and $null -ne $cfg.$Key) {
+        if ($def -and $def.Type -eq 'bool') { return ($cfg.$Key -eq $true) }
+        return $cfg.$Key
+    }
+    if ($def) { $def.Default }
+}
+
+# Into ccr.json, the other keys as they are (one that does not parse is
+# never overwritten: Save-CcrConfig throws).
+function Set-CcrSetting([string]$Key, $Value) {
+    $cfg = Get-CcrConfig
+    if (-not $cfg) { $cfg = [pscustomobject]@{} }
+    $cfg | Add-Member -NotePropertyName $Key -NotePropertyValue $Value -Force
+    Save-CcrConfig $cfg
+}
+
+function Get-CcrLogDir {
+    $base = if ($script:CcrConfigPath) { Split-Path -Parent $script:CcrConfigPath }
+    else { $st = Get-CcrStatePath; if ($st) { Split-Path -Parent $st } }
+    if ($base) { Join-Path $base 'logs' }
+}
+
+# This PC's file of today, whether the log is on or not.
+function Get-CcrLogFile {
+    $dir = Get-CcrLogDir
+    if (-not $dir) { return $null }
+    $pc = [Environment]::MachineName -replace '[^A-Za-z0-9_-]', '_'
+    Join-Path $dir "ccr-$pc-$((Get-Date).ToString('yyyy-MM-dd')).log"
+}
+
+function Test-CcrDebugEnv { [bool]$env:CCR_DEBUG -and $env:CCR_DEBUG -notin '0', 'false', 'off', 'no' }
+
+# At every start, and after Ctrl+S: is the log on? The files older than
+# $CcrLogDays days go either way, the other PCs' too.
+function Initialize-CcrLog {
+    $script:CcrLogPath = $null
+    $dir = Get-CcrLogDir
+    if (-not $dir) { return }
+    if (-not $WhatIfPreference -and [IO.Directory]::Exists($dir)) {
+        $cut = (Get-Date).Date.AddDays(-$script:CcrLogDays)
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'ccr-*.log' -File -ErrorAction SilentlyContinue)) {
+            if ($f.LastWriteTime -lt $cut) { try { [IO.File]::Delete($f.FullName) } catch { } }
+        }
+    }
+    if ((Test-CcrDebugEnv) -or (Get-CcrSetting 'debugLog')) { $script:CcrLogPath = Get-CcrLogFile }
+}
+
+# One line of the log. -Session: a conversation as tool, account and id,
+# plus its title and folder unless it belongs to a local account (Ollama:
+# what is local stays local). -Err: an error ccr went on after, and where.
+function Write-CcrLog {
+    param([string]$Area, [string]$Name, [System.Collections.IDictionary]$Data, $Session, $Err)
+    if (-not $script:CcrLogPath) { return }
+    try {
+        $o = [ordered]@{ t = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss.fffzzz'); pid = $PID; v = $script:CcrVersion; ed = 'ps'; area = $Area; ev = $Name }
+        if ($Session) {
+            $o.tool = "$($Session.Tool)"; $o.acct = "$($Session.Root)"; $o.id = "$($Session.SessionId)"
+            if ($Session.PSObject.Properties['Local'] -and $Session.Local) { $o.local = $true }
+            else { $o.title = "$($Session.Title)"; $o.cwd = "$($Session.Cwd)" }
+        }
+        if ($Data) { foreach ($k in @($Data.Keys | Sort-Object)) { $o["$k"] = $Data[$k] } }   # sorted: the same order as ccr.py
+        if ($null -ne $Err) {
+            $o.err = "$Err"
+            if ($Err -is [System.Management.Automation.ErrorRecord] -and $Err.ScriptStackTrace) {
+                $o.at = (("$($Err.ScriptStackTrace)" -split "`r?`n")[0] -replace '^at ', '' -replace '(?<=, ).*[\\/](?=[^\\/]+: )', '')
+            }
+        }
+        $line = ($o | ConvertTo-Json -Compress -Depth 5) + "`n"
+        $dir = Split-Path -Parent $script:CcrLogPath
+        if (-not [IO.Directory]::Exists($dir)) { $null = [IO.Directory]::CreateDirectory($dir) }
+        # Several ccr at once (tabs, a MAP): the file may be busy for a moment.
+        for ($i = 0; $i -lt 4; $i++) {
+            try { [IO.File]::AppendAllText($script:CcrLogPath, $line, [Text.UTF8Encoding]::new($false)); break }
+            catch { Start-Sleep -Milliseconds 25 }
+        }
+    }
+    catch { }
+}
+
+# An account in the log: label (* = the default), local and where, its dir.
+function Format-CcrLogRoot($R) {
+    $where = if ($R.OllamaUrl) { $R.OllamaUrl } else { 'this PC' }
+    "$(if ($R.Label) { $R.Label } else { 'default' })$(if ($R.Default) { '*' })$(if ($R.Local) { " (local, $where)" }) = $($R.Path)"
+}
+
+# Text cut into lines of at most $Width characters, at the spaces.
+function Split-CcrText([string]$Text, [int]$Width) {
+    $rows = [System.Collections.Generic.List[string]]::new()
+    $line = ''
+    foreach ($w in ($Text -split ' ')) {
+        if ($line -and ($line.Length + 1 + $w.Length) -gt $Width) { $rows.Add($line); $line = $w }
+        else { $line = if ($line) { "$line $w" } else { $w } }
+    }
+    if ($line) { $rows.Add($line) }
+    $rows.ToArray()
+}
+
+function Open-CcrFolder([string]$Dir) {
+    try {
+        if ($IsWindows) { & explorer.exe $Dir }
+        elseif ($IsMacOS) { & open $Dir }
+        else { & xdg-open $Dir 2>$null }
+    }
+    catch { Show-CcrNotice "ccr: cannot open $Dir ($_)" }
+}
+
+# Ctrl+S in the picker, or ccr -Settings: one row per setting of the table
+# above; Enter changes the highlighted one, Ctrl+O opens the folder of the
+# log. Runs inside the alt buffer.
+function Show-CcrSettingsPage {
+    $dot = [char]0x00B7
+    $cursor = 0
+    while ($true) {
+        $w = [Math]::Max(40, [Console]::WindowWidth - 1)
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $lines.Add("`e[1mSettings`e[22m  `e[2msaved in ccr.json: every PC that syncs it has the same ones`e[22m")
+        $lines.Add("`e[2m$([char]0x2191)$([char]0x2193) move $dot Enter change $dot Ctrl+O open the log folder $dot Esc back`e[22m")
+        for ($i = 0; $i -lt $script:CcrSettings.Count; $i++) {
+            $st = $script:CcrSettings[$i]
+            $val = if (Get-CcrSetting $st.Key) { "`e[32mon`e[39m " } else { 'off' }
+            $row = "  $($st.Name.PadRight(16)) $val"
+            if ($i -eq $cursor) { $row = "`e[7m$row`e[27m" }
+            $lines.Add($row)
+        }
+        $cur = $script:CcrSettings[$cursor]
+        $lines.Add('')
+        foreach ($l in @(Split-CcrText $cur.Text ($w - 4))) { $lines.Add("    $l") }
+        $lines.Add('')
+        if ($cur.Key -eq 'debugLog') {
+            $lines.Add("    file    $(Format-CcrCwd (Get-CcrLogFile) ($w - 12))")
+            $lines.Add("            `e[2mone file per PC and day, kept $($script:CcrLogDays) days; ccr -Log shows the last lines`e[22m")
+            if (Test-CcrDebugEnv) { $lines.Add("            `e[33mon for this run anyway: CCR_DEBUG is set`e[39m") }
+        }
+        $lines.Add("    saved   $(if ($script:CcrConfigPath) { Format-CcrCwd $script:CcrConfigPath ($w - 12) } else { 'nowhere: ccr has no ccr.json path' })")
+        Write-CcrScreen $lines
+        $k = [Console]::ReadKey($true)
+        $ctrl = [bool]($k.Modifiers -band [ConsoleModifiers]::Control)
+        if ($ctrl -and $k.Key -eq [ConsoleKey]::C) { return }
+        if ($ctrl -and $k.Key -eq [ConsoleKey]::O) {
+            $dir = Get-CcrLogDir
+            if (-not $dir -or -not [IO.Directory]::Exists($dir)) { Show-CcrNotice "ccr: no log yet - with the debug log on, ccr writes it in $dir" '33' }
+            else { Open-CcrFolder $dir }
+            continue
+        }
+        switch ($k.Key) {
+            'UpArrow' { if ($cursor -gt 0) { $cursor-- } }
+            'DownArrow' { if ($cursor -lt $script:CcrSettings.Count - 1) { $cursor++ } }
+            'Escape' { return }
+            'Enter' {
+                $new = -not (Get-CcrSetting $cur.Key)
+                if ($WhatIfPreference) { Show-CcrNotice "WhatIf: would turn '$($cur.Name)' $(if ($new) { 'on' } else { 'off' }) in ccr.json." '33'; continue }
+                if (-not $new) { Write-CcrLog settings set @{ key = $cur.Key; value = $new } }   # the last line before it stops
+                try { Set-CcrSetting $cur.Key $new }
+                catch { Show-CcrNotice "$($_.Exception.Message)"; continue }
+                if ($cur.Key -eq 'debugLog') { Initialize-CcrLog }
+                if ($new) { Write-CcrLog settings set @{ key = $cur.Key; value = $new } }
+            }
+        }
+    }
+}
+
+# A line of the log for reading: the time, process, edition and version,
+# area and event, then the details as name=value.
+function Format-CcrLogLine([string]$Line) {
+    try { $j = $Line | ConvertFrom-Json -ErrorAction Stop } catch { return $Line }
+    $time = if ($j.t -is [datetime]) { $j.t.ToString('HH:mm:ss.fff') }
+    elseif ("$($j.t)" -match 'T(\d\d:\d\d:\d\d(\.\d+)?)') { $Matches[1] } else { "$($j.t)" }
+    $rest = @(foreach ($p in $j.PSObject.Properties) {
+            if ($p.Name -in 't', 'pid', 'v', 'ed', 'area', 'ev') { continue }
+            $v = if ($p.Value -is [string]) { $p.Value } else { ConvertTo-Json -InputObject $p.Value -Compress -Depth 5 }
+            "$($p.Name)=$v"
+        }) -join '  '
+    "$time  $($j.pid) $($j.ed) v$($j.v)  $($j.area) $($j.ev)  $rest".TrimEnd()
+}
+
+# ccr -Log: on or off, the files (every PC's), and the last lines of this
+# PC's latest file.
+function Show-CcrLog([int]$Lines = 40) {
+    $dir = Get-CcrLogDir
+    $on = [bool]$script:CcrLogPath
+    Write-Host "ccr: the debug log is $(if ($on) { 'on' } else { 'off' })$(if (Test-CcrDebugEnv) { ' for this run (CCR_DEBUG)' }) - Ctrl+S in the picker, or ccr -Settings, turns it $(if ($on) { 'off' } else { 'on' })."
+    $files = @(if ($dir -and [IO.Directory]::Exists($dir)) { Get-ChildItem -LiteralPath $dir -Filter 'ccr-*.log' -File | Sort-Object LastWriteTime -Descending })
+    if (-not $files.Count) { Write-Host "ccr: no log files$(if ($dir) { " in $dir" })."; return }
+    Write-Host "ccr: $($files.Count) file(s) in $dir"
+    foreach ($f in @($files | Select-Object -First 8)) { Write-Host ('  {0}  {1,6} KB  {2}' -f $f.LastWriteTime.ToString('yyyy-MM-dd HH:mm'), [Math]::Ceiling($f.Length / 1KB), $f.Name) }
+    $pc = [Environment]::MachineName -replace '[^A-Za-z0-9_-]', '_'
+    $show = @($files | Where-Object { $_.Name -like "ccr-$pc-*" })[0]
+    if (-not $show) { $show = $files[0] }
+    Write-Host ''
+    Write-Host "ccr: the last $Lines lines of $($show.Name):"
+    foreach ($l in @(Get-Content -LiteralPath $show.FullName -Tail $Lines -Encoding utf8)) { Format-CcrLogLine $l }
 }
 
 # Multi-account mode starts by giving the dirs the tools use today a label,
@@ -1489,7 +1718,7 @@ function Get-CcrClaudeSession {
                 Cleared        = $false
             }
         }
-        catch { Write-Verbose "ccr: skipping $($file.FullName): $_" }
+        catch { Write-Verbose "ccr: skipping $($file.FullName): $_"; Write-CcrLog list skip-file @{ tool = 'claude'; acct = "$($Root.Label)"; file = $file.Name } -Err $_ }
     }
     $list = @($out)
 
@@ -1647,7 +1876,7 @@ function Initialize-CcrSqlite {
         )
         return
     }
-    catch { Write-Verbose "ccr: emitting the sqlite calls failed ($_), compiling them" }
+    catch { Write-Verbose "ccr: emitting the sqlite calls failed ($_), compiling them"; Write-CcrLog sqlite emit-failed -Err $_ }
     if ('CcrSqlite' -as [type]) { return }
     Add-Type -TypeDefinition (@'
 using System;
@@ -1776,7 +2005,7 @@ function Get-CcrCodexTitleMap {
             foreach ($ext in '', '-wal', '-shm') { Remove-Item -LiteralPath ($tmp + $ext) -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
         }
     }
-    catch { Write-Verbose "ccr: codex title overlay unavailable: $_" }
+    catch { Write-Verbose "ccr: codex title overlay unavailable: $_"; Write-CcrLog codex titles-unread -Err $_ }
 
     # Historical rename names: codex <= 0.14x wrote them to session_index.jsonl
     # and current versions still honor them, but never migrated them into the
@@ -1816,7 +2045,7 @@ function Get-CcrCodexTitleMap {
             if ($out.Length) { [IO.File]::AppendAllText($shared, $out.ToString(), $utf8) }
             if ($in.Length) { [IO.File]::AppendAllText($localIdx, $in.ToString(), $utf8) }
         }
-        catch { Write-Verbose "ccr: codex names not shared: $_" }
+        catch { Write-Verbose "ccr: codex names not shared: $_"; Write-CcrLog codex names-unshared -Err $_ }
     }
     $map
 }
@@ -1938,7 +2167,7 @@ function Get-CcrCodexSession {
             }
             finally { $fs.Dispose() }
         }
-        catch { Write-Verbose "ccr: skipping $($file.FullName): $_"; continue }
+        catch { Write-Verbose "ccr: skipping $($file.FullName): $_"; Write-CcrLog list skip-file @{ tool = 'codex'; acct = "$($Root.Label)"; file = $file.Name } -Err $_; continue }
         if ($skip) { continue }
 
         if ($cwd) { $cwd = $cwd -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', '' }
@@ -2102,7 +2331,7 @@ function Get-CcrAgyTitleArgs {
     if (Test-Path -LiteralPath $own) {
         $raw = try { Get-Content -LiteralPath $own -Raw -ErrorAction Stop } catch { '' }
         $j = try { $raw | ConvertFrom-Json -ErrorAction Stop } catch { $null }
-        if (($j -and $j.PSObject.Properties['title']) -or (-not $j -and "$raw" -match '"title"\s*:')) { return @() }
+        if (($j -and $j.PSObject.Properties['title']) -or (-not $j -and "$raw" -match '"title"\s*:')) { Write-CcrLog agy title @{ result = "agy's own title command, in $own" }; return @() }
     }
     $state = Get-CcrStatePath
     if (-not $state) { return @() }
@@ -2118,8 +2347,9 @@ function Get-CcrAgyTitleArgs {
                 Set-Content -LiteralPath $file -Value $json -NoNewline -Encoding utf8NoBOM -ErrorAction Stop -WhatIf:$false
             }
         }
-        catch { return @() }
+        catch { Write-CcrLog agy title-failed @{ file = $file } -Err $_; return @() }
     }
+    Write-CcrLog agy title @{ result = 'ccr names the tab'; file = $file }
     @('--settings', $file)
 }
 
@@ -2147,8 +2377,8 @@ function Get-CcrAgySession {
             @{ Sql = 'SELECT conversation_id, substr(user_body, 1, 400) FROM conversations_fts WHERE chunk_index = 0'; Columns = 2 }
         )
     }
-    catch { Write-Verbose "ccr: agy's index is unreadable: $_"; return @() }
-    if ($null -eq $res[0] -and $null -eq $res[1]) { Write-Verbose "ccr: agy's index has neither conversation_summaries nor conversations_fts - a newer agy? (docs/agy.md)"; return @() }
+    catch { Write-Verbose "ccr: agy's index is unreadable: $_"; Write-CcrLog agy unreadable -Err $_; return @() }
+    if ($null -eq $res[0] -and $null -eq $res[1]) { Write-Verbose "ccr: agy's index has neither conversation_summaries nor conversations_fts - a newer agy? (docs/agy.md)"; Write-CcrLog agy no-tables; return @() }
     $skip = @{}
     foreach ($r in @($res[2])) { if ($r) { $skip["$($r[0])"] = $true } }
     foreach ($r in @($res[1])) { if ($r -and "$($r[4])" -eq '1') { $skip["$($r[0])"] = $true } }
@@ -2202,6 +2432,7 @@ function Get-CcrAgySession {
             Archived     = $false
         }
     }
+    Write-CcrLog agy list @{ summaries = @(@($res[0]) | Where-Object { $_ }).Count; indexed = @(@($res[1]) | Where-Object { $_ }).Count; skipped = $skip.Count; rows = @($out | Where-Object { $_ }).Count }
     @($out)
 }
 
@@ -2354,7 +2585,7 @@ function Get-CcrSessionUsage {
     $u = New-CcrUsage
     foreach ($f in $files) {
         try { if ($Session.Tool -eq 'claude') { Read-CcrClaudeUsage $f.FullName $SinceUtc $u } else { Read-CcrCodexUsage $f.FullName $SinceUtc $u } }
-        catch { Write-Verbose "ccr: usage of $($f.FullName) unreadable: $_" }
+        catch { Write-Verbose "ccr: usage of $($f.FullName) unreadable: $_"; Write-CcrLog usage unreadable @{ file = $f.Name } -Err $_ }
     }
     if ($u.Turns -eq 0) { return $null }
     $u
@@ -2795,7 +3026,7 @@ function Move-CcrSessionToRoot {
         $name = Get-CcrCodexCuratedName -RootPath $Session.RootPath -SessionId $Session.SessionId
         if ($name) { Add-CcrCodexIndexName -RootPath $TargetRoot.Path -SessionId $Session.SessionId -Name $name }
     }
-    catch { Write-Verbose "ccr: thread name of $($Session.SessionId) not carried over: $_" }
+    catch { Write-Verbose "ccr: thread name of $($Session.SessionId) not carried over: $_"; Write-CcrLog move name-lost @{ id = "$($Session.SessionId)" } -Err $_ }
     $dst
 }
 
@@ -3780,10 +4011,11 @@ function Invoke-CcrInstall {
     Update-CcrSessionPath
     $before = Get-CcrToolInstall -Tool $Tool
     $plan = Get-CcrInstallPlan -State $before
-    if ($plan.Kind -eq 'none') { Write-Warning "ccr: $($plan.Note)"; return $false }
+    if ($plan.Kind -eq 'none') { Write-CcrLog install none @{ tool = $Tool; why = $plan.Note }; Write-Warning "ccr: $($plan.Note)"; return $false }
     $shown = if ($plan.Kind -eq 'installer' -and $IsWindows) { "powershell -NoProfile -ExecutionPolicy Bypass -Command `"$($plan.Script)`"" }
     elseif ($plan.Kind -eq 'installer') { "sh -c '$($plan.Script)'" } else { $plan.Text }
     $was = if ($before.Method) { "$Tool $($before.Version) ($($before.Method))" } else { "$Tool (not installed)" }
+    Write-CcrLog install start @{ tool = $Tool; was = $was; runs = $shown; dry = [bool]$WhatIfPreference }
     if (-not $PSCmdlet.ShouldProcess($was, $shown)) { return $true }
     Write-Host "ccr: $($plan.Verb) $Tool - running: $shown" -ForegroundColor Yellow
     # agy has no variable for its data dir: nothing to set.
@@ -3808,7 +4040,7 @@ function Invoke-CcrInstall {
         else { $exe = $plan.Argv[0]; $rest = @($plan.Argv | Select-Object -Skip 1); & $exe @rest }
         $code = $LASTEXITCODE
     }
-    catch { Write-Warning "ccr: $($plan.Verb) $Tool failed: $_" }
+    catch { Write-CcrLog install failed @{ tool = $Tool } -Err $_; Write-Warning "ccr: $($plan.Verb) $Tool failed: $_" }
     finally { $env:Path = $prevPath; if ($var) { [Environment]::SetEnvironmentVariable($var, $prev) } }
     $lb = Join-Path $HOME '.local\bin'
     if ($Tool -eq 'claude' -and (Test-Path -LiteralPath (Join-Path $lb 'claude.exe')) -and (Add-CcrUserPath $lb)) {
@@ -3816,6 +4048,7 @@ function Invoke-CcrInstall {
     }
     Update-CcrSessionPath
     $after = Get-CcrToolInstall -Tool $Tool
+    Write-CcrLog install done @{ tool = $Tool; exit = $code; now = $(if ($after.Path) { "$($after.Version) $($after.Method)" } else { 'not found' }) }
     if ($after.Path) {
         $delta = if ($before.Version -and $after.Version -and $before.Version -ne $after.Version) { " (was $($before.Version))" } else { '' }
         Write-Host "ccr: $Tool $($after.Version) is ready$delta - $(Format-CcrCwd $after.Path 60)" -ForegroundColor Green
@@ -3957,7 +4190,7 @@ function Save-CcrPanelDefault([object]$Panel) {
         $cfg | Add-Member -NotePropertyName panel -NotePropertyValue ([pscustomobject]$val) -Force
         Save-CcrConfig $cfg
     }
-    catch { Write-Verbose "ccr: panel not remembered: $_" }
+    catch { Write-Verbose "ccr: panel not remembered: $_"; Write-CcrLog panel unsaved -Err $_ }
 }
 
 # "codex gpt-6-astra max": tool, model and effort an agent runs with.
@@ -5073,6 +5306,7 @@ function Invoke-CcrPanel {
     # A local account (Ollama only) never takes part in a MAP: its agents share what they find with agents in the cloud.
     $ClaudeRoots = @($ClaudeRoots | Where-Object { $_ -and -not $_.Local }); $CodexRoots = @($CodexRoots | Where-Object { $_ -and -not $_.Local })
     if (-not "$Question".Trim()) { Write-Warning 'ccr: the MAP needs a question.'; return }
+    Write-CcrLog panel start @{ folder = $Folder; agents = @($Panel.Agents | ForEach-Object { "$($_.Tool)$(if ($_.Account) { "@$($_.Account)" }) $($_.Model) $($_.Effort)$(if ($_.Master) { ' (master)' })".Trim() }); resume = [bool]$Resume; dry = [bool]$WhatIfPreference }
     if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { Write-Warning "ccr: folder no longer exists: $Folder"; return }
     $agents = @($Panel.Agents | ForEach-Object { $_.PSObject.Copy() })
     $n = $agents.Count
@@ -5820,7 +6054,7 @@ function Get-CcrAgyModels {
             if ($v -match $script:CcrOptValueRe -and -not @($list | Where-Object { $_.Value -eq $v }).Count) { $list.Add([pscustomobject]@{ Value = $v; Note = $note }) }
         }
     }
-    catch { Write-Verbose "ccr: agy models failed: $_" }
+    catch { Write-Verbose "ccr: agy models failed: $_"; Write-CcrLog agy models-failed -Err $_ }
     $list
 }
 
@@ -6036,6 +6270,7 @@ function Get-CcrPickerGuide([int]$Width, [bool]$AcctMode, [bool]$LimitsOn) {
             @('F5', 'read the conversations again, for the ones started or changed since the list opened: the filter stays, the marks go'))
         , @('Managing',
             @('Ctrl+A', 'accounts: add one, log in, copy settings, remove, turn multi-account mode off'),
+            @('Ctrl+S', 'settings, saved in ccr.json: for now the debug log, on or off (ccr -Settings; ccr -Log shows the last lines)'),
             @('Ctrl+F', 'find the window of the running conversation of the highlighted row: it comes to the front with its tab selected, and its title blinks'),
             @('Ctrl+X', 'close the running conversation of the highlighted row (it is kept)'),
             @('Ctrl+I  or  Ctrl+T', 'install or update Claude Code, Codex and the Antigravity CLI (agy) with their official installers'),
@@ -6159,7 +6394,7 @@ function Save-CcrLimitsEntry([string]$Key, [object]$Entry) {
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $p))
         [IO.File]::WriteAllText($p, ($c | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
     }
-    catch { Write-Verbose "ccr: limits not cached: $_" }
+    catch { Write-Verbose "ccr: limits not cached: $_"; Write-CcrLog limits uncached -Err $_ }
 }
 
 # The first non-empty line, at most 60 characters.
@@ -6606,7 +6841,7 @@ function Select-CcrSession {
             $h = [Console]::WindowHeight
             # The key legend wraps onto as many lines as the window needs.
             # The essentials; every other key is in the guide (Ctrl+G or F1).
-            $hint = "$([char]0x2191)$([char]0x2193) move $([char]0x00B7) Tab $(if ($acctMode) { 'mark/account' } else { 'mark' }) $([char]0x00B7) Enter open $([char]0x00B7) Ctrl+N new $([char]0x00B7) Ctrl+G/F1 guide: all the keys $([char]0x00B7) Esc cancel $([char]0x00B7) type to filter $([char]0x00B7) v$script:CcrVersion"
+            $hint = "$([char]0x2191)$([char]0x2193) move $([char]0x00B7) Tab $(if ($acctMode) { 'mark/account' } else { 'mark' }) $([char]0x00B7) Enter open $([char]0x00B7) Ctrl+N new $([char]0x00B7) Ctrl+S settings $([char]0x00B7) Ctrl+G/F1 guide: all the keys $([char]0x00B7) Esc cancel $([char]0x00B7) type to filter $([char]0x00B7) v$script:CcrVersion"
             $hintLines = @(Split-CcrHint $hint ($w - 1))
             $tableLines = @(Get-CcrAccountTable $w)
             $viewH = [Math]::Max(1, $h - 1 - $hintLines.Count - $tableLines.Count - $(if ($updNote) { 1 } else { 0 }))
@@ -6778,6 +7013,11 @@ function Select-CcrSession {
                 [void][Console]::ReadKey($true)
                 return [pscustomobject]@{ Restart = $true; Filter = $filter }
             }
+            # Ctrl+S: the settings page (v0.104) - for now the debug log.
+            if ($ctrl -and $k.Key -eq [ConsoleKey]::S) {
+                Show-CcrSettingsPage
+                continue
+            }
             # Ctrl+A: the account page (the same key as the fzf picker of
             # ccr.py, where Ctrl+M is indistinguishable from Enter).
             if ($ctrl -and $k.Key -eq [ConsoleKey]::A) {
@@ -6793,6 +7033,7 @@ function Select-CcrSession {
                         Write-Host "WhatIf: would $($act.Action) $(if ($act.Label) { "$($act.Tool) account '$($act.Label)'" } else { 'multi-account mode' })$(if ($act.CopySettings) { ' (copying the default account settings)' })." -ForegroundColor Yellow
                     }
                     else {
+                        Write-CcrLog account $act.Action @{ tool = "$($act.Tool)"; label = "$($act.Label)" }
                         switch ($act.Action) {
                             'add' { Add-CcrAccount -Label $act.Label -Tool $act.Tool -CopySettings:([bool]$act.CopySettings) }
                             'settings' { Copy-CcrSettings $act.Tool $act.From $act.To }
@@ -6803,7 +7044,7 @@ function Select-CcrSession {
                         }
                     }
                 }
-                catch { Write-Warning "ccr: $($act.Action) failed: $_" }
+                catch { Write-CcrLog account failed @{ action = $act.Action; tool = "$($act.Tool)"; label = "$($act.Label)" } -Err $_; Write-Warning "ccr: $($act.Action) failed: $_" }
                 Write-Host ''
                 Write-Host 'ccr: press any key to go back to the picker' -ForegroundColor DarkGray
                 [void][Console]::ReadKey($true)
@@ -6820,6 +7061,7 @@ function Select-CcrSession {
                         if ($WhatIfPreference) { Show-CcrNotice "WhatIf: would close '$($s.Title)' (pid $($s.ProcessId))." '33' }
                         else {
                             [Console]::Write("`e[H`e[33mccr: closing '$($s.Title)'...`e[39m`e[K")
+                            Write-CcrLog picker close -Session $s -Data @{ proc = $s.ProcessId; kind = "$($s.RunKind)" }
                             if (Stop-CcrSession -Session $s) { $s.Running = $false; $s.ProcessId = $null; $s.RunKind = '' }
                             else { Show-CcrNotice "ccr: could not close '$($s.Title)' (pid $($s.ProcessId))." }
                         }
@@ -6976,6 +7218,7 @@ function Select-CcrSession {
                                 $err = $null
                                 try { $ok = Remove-CcrSessionData -Session $victim }
                                 catch { $ok = $false; $err = $_ }
+                                Write-CcrLog delete $(if ($ok) { 'done' } else { 'failed' }) -Session $victim -Err $err
                                 $key = "$($victim.Tool)|$($victim.SessionId)"
                                 if ($ok) {
                                     [void]$sel.Remove($key)
@@ -7155,6 +7398,7 @@ function Invoke-CcrAutoUpdate([string]$Channel, [string]$SelfPath) {
     $script:CcrAutoChecked = $true
     Set-CcrChannelState $Channel @{ checked = $now }
     $sha = Get-CcrBranchHead $branch 3
+    Write-CcrLog update check @{ channel = $Channel; branch = $branch; head = $(if ($sha) { $sha } else { 'no answer' }); installed = "$($st['sha'])" }
     if (-not $sha -or $sha -eq "$($st['sha'])") { return $null }
     $target = Get-CcrChannelPath $Channel $SelfPath
     $got = Receive-CcrScript -Ref $sha -TimeoutSec 10
@@ -7167,6 +7411,7 @@ function Invoke-CcrAutoUpdate([string]$Channel, [string]$SelfPath) {
         Suspend-CcrLoader
         Write-Host "ccr: auto-updating channel '$Channel' v$had -> v$($got.Version) (branch $branch @ $($sha.Substring(0, 7)))..." -ForegroundColor Yellow
         Resume-CcrLoader
+        Write-CcrLog update auto @{ channel = $Channel; from = $had; to = $got.Version }
         Install-CcrScript $got.Tmp $target
         Set-CcrChannelState $Channel @{ sha = $sha }
         @{ From = $had; To = $got.Version }
@@ -7327,6 +7572,14 @@ function Resume-CcSessions {
         into that account's dir first when it differs (both claude and
         codex; running sessions are refused).
     .EXAMPLE
+        ccr -Settings
+        The settings page (Ctrl+S in the picker), saved in ccr.json: for now
+        the debug log. On, ccr writes down what it does in logs next to
+        ccr.json, one file per PC and day, kept 14 days (CCR_DEBUG=1: on for
+        one run). ccr -Log lists the files and shows the last lines of this
+        PC's. Never the text of a conversation, and for a local account not
+        even its title, folder or command.
+    .EXAMPLE
         ccr   then Ctrl+X
         Close the running conversation of the highlighted row (a stray
         background session, a forgotten tab). The age column shows red
@@ -7472,6 +7725,10 @@ function Resume-CcSessions {
         # (Ctrl+J) in the picker; 0 = ccr.json "usageHours", else 5 = the
         # length of Claude's usage window.
         [ValidateRange(0, 24 * 365)][int]$UsageHours = 0,
+        # The settings page (Ctrl+S in the picker): for now the debug log.
+        [switch]$Settings,
+        # The debug log: on or off, its files, the last lines of this PC's.
+        [switch]$Log,
         # The version, as ccr.py --version prints it.
         [switch]$Version,
         # -WhatIf by another name, as in ccr.py (--dry-run / -DryRun).
@@ -7493,7 +7750,7 @@ function Resume-CcSessions {
             'remove-account' = 'RemoveAccount'; 'disable-accounts' = 'DisableAccounts'; 'copy-settings' = 'CopySettings'
             'copy-statusline' = 'CopySettings'; local = 'Local'; ollama = 'Ollama'; tool = 'Tool'; top = 'Top'; new = 'New'; 'new-window' = 'NewWindow'
             'dry-run' = 'WhatIf'; dryrun = 'WhatIf'; whatif = 'WhatIf'; 'usage-hours' = 'UsageHours'; usage = 'Usage'; install = 'Install'; panel = 'Panel'; map = 'Panel'; continue = 'Continue'
-            version = 'Version'; filter = '' }
+            version = 'Version'; settings = 'Settings'; log = 'Log'; filter = '' }
         $takesValue = 'Channel', 'Root', 'AddAccount', 'RemoveAccount', 'Tool', 'Top', 'UsageHours', 'Install', 'Ollama'
         $again = @{} + $PSBoundParameters
         $again.Remove('Filter')
@@ -7515,12 +7772,41 @@ function Resume-CcSessions {
     }
     $filterText = if ($Filter) { ($Filter -join ' ').Trim() } else { '' }
 
+    # --- the debug log (v0.104): on or off for this run, then its first line -----
+    # (the filter words are not written down: only how long they are)
+    Initialize-CcrLog
+    $runClock = [Diagnostics.Stopwatch]::StartNew()
+    if ($Log) { Show-CcrLog; return }   # not itself written down
+    Write-CcrLog run start @{
+        args = @($PSBoundParameters.Keys | Where-Object { $_ -ne 'Filter' } | ForEach-Object { "$_=$($PSBoundParameters[$_])" })
+        filter = $filterText.Length; dry = [bool]$WhatIfPreference; pc = [Environment]::MachineName
+        os = [Runtime.InteropServices.RuntimeInformation]::OSDescription; shell = "pwsh $($PSVersionTable.PSVersion)"
+        script = "$($MyInvocation.MyCommand.ScriptBlock.File)"; config = "$script:CcrConfigPath"
+    }
+    if ($Settings) {
+        if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { Write-Error 'ccr: needs an interactive console.'; return }
+        $prevCtrlC = [Console]::TreatControlCAsInput
+        [Console]::TreatControlCAsInput = $true
+        $prevEnc = [Console]::OutputEncoding
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        [Console]::Write("`e[?1049h`e[?25l")
+        try { Show-CcrSettingsPage }
+        finally {
+            [Console]::Write("`e[?25h`e[?1049l")
+            [Console]::OutputEncoding = $prevEnc
+            [Console]::TreatControlCAsInput = $prevCtrlC
+        }
+        return
+    }
+
     # --- release channels (before the self-heal, on purpose) -----------------
     if ($Update -or $Channel) {
         $selfPath = $MyInvocation.MyCommand.ScriptBlock.File
         if (-not $selfPath) { $selfPath = Join-Path (Split-Path -Parent $PROFILE) 'Resume-CcSessions.ps1' }
         $ch = if ($Channel) { $Channel } else { Get-CcrChannelOf $selfPath }
-        Update-CcrSelf -Channel $ch -TargetPath (Get-CcrChannelPath $ch $selfPath) -WhatIf:$WhatIfPreference
+        Write-CcrLog update self @{ channel = $ch; target = (Get-CcrChannelPath $ch $selfPath); dry = [bool]$WhatIfPreference }
+        try { Update-CcrSelf -Channel $ch -TargetPath (Get-CcrChannelPath $ch $selfPath) -WhatIf:$WhatIfPreference }
+        catch { Write-CcrLog update self-failed -Err $_; throw }
         return
     }
 
@@ -7549,7 +7835,7 @@ function Resume-CcSessions {
                 $upd = Invoke-CcrAutoUpdate -Channel (Get-CcrChannelOf $selfPath) -SelfPath $selfPath
                 if ($upd) { $env:CCR_UPDATED_FROM = "$($upd.From)>$($upd.To)" }
             }
-            catch { Suspend-CcrLoader; Write-Warning "ccr: auto-update failed: $_"; Resume-CcrLoader }
+            catch { Write-CcrLog update auto-failed -Err $_; Suspend-CcrLoader; Write-Warning "ccr: auto-update failed: $_"; Resume-CcrLoader }
         }
 
         # --- stale-shell self-heal ---------------------------------------------
@@ -7649,6 +7935,7 @@ function Resume-CcSessions {
             $claudeRoots = @($allClaudeRoots | Where-Object { $_.Label -eq $Root } | ForEach-Object { [pscustomobject]@{ Label = $_.Label; Path = $_.Path; Default = $true; Local = $_.Local; OllamaUrl = $_.OllamaUrl } })
             $codexRoots = @($allCodexRoots | Where-Object { $_.Label -eq $Root } | ForEach-Object { [pscustomobject]@{ Label = $_.Label; Path = $_.Path; Default = $true; Local = $_.Local; OllamaUrl = $_.OllamaUrl } })
         }
+        Write-CcrLog run accounts @{ claude = @($allClaudeRoots | ForEach-Object { Format-CcrLogRoot $_ }); codex = @($allCodexRoots | ForEach-Object { Format-CcrLogRoot $_ }); root = $Root }
 
         # The files of every listed account first - a cheap count that gives
         # the loader its total - then each account is read with them, the
@@ -7674,6 +7961,7 @@ function Resume-CcSessions {
         foreach ($w in $work) {
             $before = if ($load) { $load.Done } else { 0 }
             if ($load) { $load.Label = "$($w.Tool) $([char]0x00B7) $(if ($w.Root.Label) { $w.Root.Label } else { 'default' })" }
+            $readClock = [Diagnostics.Stopwatch]::StartNew()
             $got = switch ($w.Tool) {
                 'claude' { Get-CcrClaudeSession -Root $w.Root -Files $w.Files }
                 'codex' {
@@ -7686,6 +7974,7 @@ function Resume-CcSessions {
                 'agy' { Get-CcrAgySession }
             }
             foreach ($s in $got) { $sessions.Add($s) }
+            Write-CcrLog list read @{ tool = $w.Tool; acct = $(if ($w.Tool -eq 'agy') { '' } else { "$($w.Root.Label)" }); files = [int]$w.Count; rows = @($got | Where-Object { $_ }).Count; ms = $readClock.ElapsedMilliseconds }
             if ($load) { $load.Done = $before + $w.Count }
         }
         if ($sessions.Count -eq 0 -and -not ($New -or $Panel -or $Continue)) {
@@ -7697,6 +7986,7 @@ function Resume-CcSessions {
 
         $sorted = @($sessions | Sort-Object LastActivity -Descending)
         if ($Top -gt 0) { $sorted = @($sorted | Select-Object -First $Top) }
+        Write-CcrLog list done @{ rows = $sessions.Count; shown = $sorted.Count; ms = $runClock.ElapsedMilliseconds }
     }
     finally { Stop-CcrLoader; $ProgressPreference = $prevProgress }
 
@@ -7740,8 +8030,9 @@ function Resume-CcSessions {
         $usageDefault = [bool]$Usage -or [bool]($cfgU -and $cfgU.usageColumn)
         $picked = Select-CcrSession -Sessions $sorted -InitialFilter $filterText -NoMultiOpen:(-not $canMultiOpen) -ClaudeRoots $claudeRoots -CodexRoots $codexRoots -AllClaudeRoots $allClaudeRoots -AllCodexRoots $allCodexRoots -UsageHours $UsageHours -Usage:$usageDefault
     }
-    if ($null -eq $picked) { Write-Host 'ccr: cancelled.'; return }
+    if ($null -eq $picked) { Write-CcrLog picker cancel; Write-Host 'ccr: cancelled.'; return }
     if ($picked -isnot [System.Array] -and $picked.PSObject.Properties['Restart']) {
+        Write-CcrLog picker restart
         # An account was added from inside the picker, or F5: run again from
         # the top with the same arguments, so the listing and the account
         # column reflect the new ccr.json and the conversations as they are now.
@@ -7811,16 +8102,18 @@ function Resume-CcSessions {
             if (-not $newRoot) { $newRoot = @($toolRoots | Where-Object Default | Select-Object -First 1)[0] }
         }
         if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            Write-CcrLog launch new-failed @{ tool = $newTool; why = 'the folder no longer exists' }
             Write-Warning "ccr: folder no longer exists: $dir"
             return
         }
         if (-not (Get-Command $newTool -CommandType Application, ExternalScript -ErrorAction SilentlyContinue)) { Update-CcrSessionPath }
         if (-not (Get-Command $newTool -CommandType Application, ExternalScript -ErrorAction SilentlyContinue)) {
+            Write-CcrLog launch new-failed @{ tool = $newTool; why = "$newTool is not installed" }
             Write-Warning "ccr: $newTool is not installed on this PC. Fix: ccr -Install $newTool   (or Ctrl+I in the picker)"
             return
         }
         $miss = if ($newRoot -and $newRoot.Local) { '' } else { Get-CcrAccountMissing $newTool $newRoot }
-        if ($miss) { Write-Warning $miss; return }
+        if ($miss) { Write-CcrLog launch new-failed @{ tool = $newTool; acct = "$($newRoot.Label)"; why = $miss }; Write-Warning $miss; return }
         # A local account (Ollama only): checked again right before the start,
         # with its model; what the agent writes in a synced folder syncs.
         $newArgs = @(if ($newTool -eq 'claude' -and $newName) { '--name', $newName }
@@ -7830,7 +8123,7 @@ function Resume-CcSessions {
             $newModel = if ($single.PSObject.Properties['NewSessionModel']) { "$($single.NewSessionModel)" } else { '' }
             $bad = Get-CcrLocalProblem $newTool $newRoot $newModel -Refresh
             if (-not $bad -and -not $newModel) { $bad = "ccr: no model chosen for the local $newTool account '$($newRoot.Label)'" }
-            if ($bad) { Write-Warning $bad; return }
+            if ($bad) { Write-CcrLog launch new-failed @{ tool = $newTool; acct = "$($newRoot.Label)"; local = $true; why = $bad }; Write-Warning $bad; return }
             if (-not $WhatIfPreference) { Add-CcrLocalWaits $newTool $newRoot.Path }
             $newArgs += @(Get-CcrLocalArgs $newTool $newRoot.Path $newModel $newRoot.OllamaUrl)
             $newVars = Get-CcrLocalEnv $newTool $newModel
@@ -7840,19 +8133,27 @@ function Resume-CcSessions {
             }
             Set-CcrLocalLastModel $newTool $newRoot.Label $newModel
         }
+        $nd = [ordered]@{ tool = $newTool; acct = "$($newRoot.Label)" }
+        if ($newRoot -and $newRoot.Local) { $nd.local = $true; $nd.model = $newModel }
+        else { $nd.name = $newName; $nd.cwd = $dir; $nd.cmd = "$(Get-CcrRootPrefix $newTool $newRoot.Path 'pwsh' $newVars)$(Join-CcrArgv (@($newTool) + $newArgs) 'pwsh')" }
+        $nd.dry = [bool]$WhatIfPreference
+        Write-CcrLog launch new $nd
         $what = "start a new $newTool session here$(if ($newRoot) { " (account: $($newRoot.Label))" })"
         if ($PSCmdlet.ShouldProcess($dir, $what)) {
             Set-Location -LiteralPath $dir
             $tabTitle = if ($newName) { "$newTool $([char]0x00B7) $newName" } else { "$newTool $([char]0x00B7) new" }
             try { $Host.UI.RawUI.WindowTitle = $tabTitle } catch { }
+            $toolClock = [Diagnostics.Stopwatch]::StartNew()
             Invoke-CcrWithRoot $newTool $newRoot.Path { & $newTool @newArgs } -Extra $newVars
+            Write-CcrLog launch exited @{ tool = $newTool; acct = "$($newRoot.Label)"; code = $LASTEXITCODE; s = [Math]::Round($toolClock.Elapsed.TotalSeconds) }
         }
         else {
             "this tab: $(Get-CcrRootPrefix $newTool $newRoot.Path 'pwsh' $newVars)$(Join-CcrArgv (@($newTool) + $newArgs) 'pwsh')   (cd $dir)"
         }
         return
     }
-    if (@($picked).Count -eq 0) { Write-Host 'ccr: cancelled.'; return }
+    if (@($picked).Count -eq 0) { Write-CcrLog picker cancel; Write-Host 'ccr: cancelled.'; return }
+    Write-CcrLog picker open @{ count = @($picked).Count }
 
     # Validate and build one launch entry per selection. Claude must run from
     # the recorded cwd (resume fails elsewhere); codex resumes from anywhere.
@@ -7869,10 +8170,12 @@ function Resume-CcSessions {
     foreach ($s in @($picked)) {
         if ($absentTool[$s.Tool]) {
             Write-Warning "ccr: skipping '$($s.Tool) $([char]0x00B7) $($s.Title)' - $($s.Tool) is not installed on this PC (ccr -Install $($s.Tool), or Ctrl+I in the picker)"
+            Write-CcrLog launch skip -Session $s -Data @{ why = "$($s.Tool) is not installed" }
             continue
         }
         if ($s.SessionId -notmatch $(if ($s.Tool -eq 'agy') { $script:CcrAgyIdRe } else { '^[0-9a-fA-F-]{36}$' })) {
             Write-Warning "ccr: skipping '$($s.Title)' - unexpected session id '$($s.SessionId)'"
+            Write-CcrLog launch skip -Session $s -Data @{ why = 'unexpected session id' }
             continue
         }
         $cwd = $s.Cwd
@@ -7881,6 +8184,7 @@ function Resume-CcSessions {
             # to (agy lists and resumes by folder); codex resumes anywhere.
             if ($s.Tool -ne 'codex') {
                 Write-Warning "ccr: skipping '$($s.Tool) $([char]0x00B7) $($s.Title)' - recorded folder no longer exists: $cwd"
+                Write-CcrLog launch skip -Session $s -Data @{ why = 'the recorded folder no longer exists' }
                 continue
             }
             Write-Warning "ccr: 'codex $([char]0x00B7) $($s.Title)' - recorded folder missing ($cwd), starting in $HOME"
@@ -7893,6 +8197,7 @@ function Resume-CcSessions {
         $forkName = if ($s.PSObject.Properties['ForkName']) { "$($s.ForkName)" } else { '' }
         if ($forkName -and $s.Tool -eq 'agy') {
             Write-Warning "ccr: '$($s.Title)' - agy makes a copy only from inside the conversation (/fork); skipped"
+            Write-CcrLog launch skip -Session $s -Data @{ why = 'agy copies only from inside (/fork)' }
             continue
         }
         # Model / effort flags only when the Shift+Enter page chose them;
@@ -7916,11 +8221,11 @@ function Resume-CcSessions {
         $tgt = if ($s.PSObject.Properties['TargetRoot']) { "$($s.TargetRoot)" } else { '' }
         if ($tgt -and $tgt -ne "$($s.Root)") {
             $moveTo = @($pool | Where-Object { $_.Label -eq $tgt } | Select-Object -First 1)[0]
-            if ($moveTo -and [bool]$moveTo.Local -ne $isLocal) { Write-Warning "ccr: '$($s.Title)' - conversations never move between a local account (Ollama) and one that talks to a cloud; skipped"; continue }
+            if ($moveTo -and [bool]$moveTo.Local -ne $isLocal) { Write-Warning "ccr: '$($s.Title)' - conversations never move between a local account (Ollama) and one that talks to a cloud; skipped"; Write-CcrLog launch skip -Session $s -Data @{ why = "local and cloud accounts never mix ($tgt)" }; continue }
             if (-not $moveTo) { Write-Warning "ccr: no $($s.Tool) dir for account '$tgt' - '$($s.Title)' stays under '$($s.Root)'" }
-            elseif ($s.Running) { Write-Warning "ccr: '$($s.Title)' is running - close it before moving it to '$tgt'; skipped"; continue }
-            elseif ($s.RunningOn) { Write-Warning "ccr: '$($s.Title)' is open on $($s.RunningOn) - close it there before moving it to '$tgt'; skipped"; continue }
-            elseif (-not $isLocal -and (Get-CcrAccountMissing $s.Tool $moveTo)) { Write-Warning "$(Get-CcrAccountMissing $s.Tool $moveTo)   '$($s.Title)' skipped, not moved."; continue }
+            elseif ($s.Running) { Write-Warning "ccr: '$($s.Title)' is running - close it before moving it to '$tgt'; skipped"; Write-CcrLog launch skip -Session $s -Data @{ why = "running, not moved to $tgt" }; continue }
+            elseif ($s.RunningOn) { Write-Warning "ccr: '$($s.Title)' is open on $($s.RunningOn) - close it there before moving it to '$tgt'; skipped"; Write-CcrLog launch skip -Session $s -Data @{ why = "open on $($s.RunningOn), not moved to $tgt" }; continue }
+            elseif (-not $isLocal -and (Get-CcrAccountMissing $s.Tool $moveTo)) { Write-Warning "$(Get-CcrAccountMissing $s.Tool $moveTo)   '$($s.Title)' skipped, not moved."; Write-CcrLog launch skip -Session $s -Data @{ why = (Get-CcrAccountMissing $s.Tool $moveTo) }; continue }
             else { $rootPath = $moveTo.Path }
         }
         if ($isLocal) {
@@ -7936,12 +8241,12 @@ function Resume-CcSessions {
             $bad = if (-not $lroot) { "ccr: the local account '$($s.Root)' is no longer in ccr.json" }
             elseif (-not $lm) { "ccr: no model found in the transcript, and none picked for '$($lroot.Label)' on this PC yet - Shift+Enter (or Ctrl+E) picks one" }
             else { Get-CcrLocalProblem $s.Tool $lroot $lm -Refresh }
-            if ($bad) { Write-Warning "$bad   '$($s.Title)' skipped$(if ($moveTo) { ', not moved' })."; continue }
+            if ($bad) { Write-Warning "$bad   '$($s.Title)' skipped$(if ($moveTo) { ', not moved' })."; Write-CcrLog launch skip -Session $s -Data @{ why = $bad }; continue }
             # Moving it where it travels further than before: from its next
             # turn the whole conversation goes there, so ask first.
             if ($moveTo -and $own -and (Get-CcrOllamaReachRank $moveTo.OllamaUrl) -gt (Get-CcrOllamaReachRank $own.OllamaUrl)) {
                 Write-Host "ccr: '$($s.Title)' moves from '$($own.Label)' (Ollama on $(Get-CcrOllamaPlace $own.OllamaUrl)) to '$($moveTo.Label)' (Ollama on $(Get-CcrOllamaPlace $moveTo.OllamaUrl)): from its next turn the whole conversation is sent to $($moveTo.OllamaUrl)." -ForegroundColor Yellow
-                if (-not $WhatIfPreference -and (Read-Host 'Move it? [y/N]') -notmatch '^\s*(y|yes)\s*$') { Write-Host "ccr: '$($s.Title)' not moved, not opened."; continue }
+                if (-not $WhatIfPreference -and (Read-Host 'Move it? [y/N]') -notmatch '^\s*(y|yes)\s*$') { Write-Host "ccr: '$($s.Title)' not moved, not opened."; Write-CcrLog launch skip -Session $s -Data @{ why = "the move to $($moveTo.Label) was declined" }; continue }
             }
             if (-not $WhatIfPreference) { Add-CcrLocalWaits $s.Tool $lroot.Path }
             $argv += @(Get-CcrLocalArgs $s.Tool $lroot.Path $lm $lroot.OllamaUrl)
@@ -7950,9 +8255,9 @@ function Resume-CcSessions {
         else { $argv += @(Get-CcrOverrideArgs $s.Tool $lm $le) }
         $cmd = Join-CcrArgv $argv 'pwsh'
         $cmdSh = Join-CcrArgv $argv 'sh'
-        $launch.Add([pscustomobject]@{ Tool = $s.Tool; Title = $(if ($forkName) { $forkName } else { $s.Title }); Cwd = $cwd; Command = $cmd; CommandSh = $cmdSh; Argv = $argv; RootPath = $rootPath; Session = $s; MoveTo = $moveTo; Vars = $vars; Fork = $forkName })
+        $launch.Add([pscustomobject]@{ Tool = $s.Tool; Title = $(if ($forkName) { $forkName } else { $s.Title }); Cwd = $cwd; Command = $cmd; CommandSh = $cmdSh; Argv = $argv; RootPath = $rootPath; Session = $s; MoveTo = $moveTo; Vars = $vars; Fork = $forkName; Model = $lm; Effort = $le })
     }
-    if ($launch.Count -eq 0) { Write-Warning 'ccr: nothing to open.'; return }
+    if ($launch.Count -eq 0) { Write-CcrLog launch nothing; Write-Warning 'ccr: nothing to open.'; return }
 
     # The first selection takes over THIS tab (which would otherwise sit idle
     # at a prompt); the rest open as new tabs. With -NewWindow (Windows only),
@@ -7979,7 +8284,7 @@ function Resume-CcSessions {
         # move) one that is still in archived_sessions.
         foreach ($l in @($launch | Where-Object { $_.Session.PSObject.Properties['Archived'] -and $_.Session.Archived })) {
             try { Restore-CcrCodexArchived $l.Session; Write-Host "ccr: unarchived '$($l.Title)'" }
-            catch { Write-Warning "ccr: could not unarchive '$($l.Title)': $_" }
+            catch { Write-CcrLog launch unarchive-failed -Session $l.Session -Err $_; Write-Warning "ccr: could not unarchive '$($l.Title)': $_" }
         }
         # Re-home first, so the resume finds the transcript in its new dir. A
         # failed move leaves the transcript where it was, so the launch falls
@@ -7988,8 +8293,10 @@ function Resume-CcSessions {
             try {
                 $null = Move-CcrSessionToRoot -Session $m.Session -TargetRoot $m.MoveTo
                 Write-Host "ccr: moved '$($m.Title)' to account '$($m.MoveTo.Label)'"
+                Write-CcrLog launch moved -Session $m.Session -Data @{ to = "$($m.MoveTo.Label)" }
             }
             catch {
+                Write-CcrLog launch move-failed -Session $m.Session -Data @{ to = "$($m.MoveTo.Label)" } -Err $_
                 Write-Warning "ccr: could not move '$($m.Title)' to '$($m.MoveTo.Label)': $_ - it opens under '$($m.Session.Root)' instead"
                 $m.RootPath = $m.Session.RootPath
                 $m.MoveTo = $null
@@ -8006,6 +8313,7 @@ function Resume-CcSessions {
                 $l.CommandSh = Join-CcrArgv $l.Argv 'sh'
             }
             catch {
+                Write-CcrLog launch copy-failed -Session $l.Session -Err $_
                 Write-Warning "ccr: could not copy '$($l.Session.Title)': $_"
                 if ($inline -eq $l) { $inline = $null }
                 $tabs = @($tabs | Where-Object { $_ -ne $l })
@@ -8040,6 +8348,19 @@ function Resume-CcSessions {
         }
     }
 
+    # The debug log: every conversation and how it opens - the command too,
+    # except for a local account's.
+    foreach ($l in $launch) {
+        $how = if ($l -eq $inline) { 'this tab' } elseif ($tabs -contains $l) { if ($IsWindows) { 'wt tab' } else { 'tmux window' } } else { 'not opened' }
+        $d = [ordered]@{ how = $how }
+        if ($l.MoveTo) { $d.to = "$($l.MoveTo.Label)" }
+        if ($l.Fork) { $d.copy = $true }
+        if ($l.Model) { $d.model = $l.Model }
+        if ($l.Effort) { $d.effort = $l.Effort }
+        if (-not ($l.Session.PSObject.Properties['Local'] -and $l.Session.Local)) { $d.cmd = (Get-CcrRootPrefix $l.Tool $l.RootPath 'pwsh' $l.Vars) + $l.Command }
+        $d.dry = -not $go
+        Write-CcrLog launch open -Session $l.Session -Data $d
+    }
     if ($go) {
         if ($tabs.Count -gt 0) {
             if ($IsWindows) { wt.exe @wtArgs }
@@ -8060,7 +8381,9 @@ function Resume-CcSessions {
             # forward it to node as a single joined string.
             $exe = $inline.Argv[0]
             $exeArgs = @($inline.Argv | Select-Object -Skip 1)
+            $toolClock = [Diagnostics.Stopwatch]::StartNew()
             Invoke-CcrWithRoot $inline.Tool $inline.RootPath { & $exe @exeArgs } -Extra $inline.Vars
+            Write-CcrLog launch exited -Session $inline.Session -Data @{ code = $LASTEXITCODE; s = [Math]::Round($toolClock.Elapsed.TotalSeconds) }
         }
     }
     else {
