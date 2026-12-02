@@ -818,6 +818,11 @@ function Get-CcrLocalEnv([string]$Tool, [string]$Model) {
 
 # The model a conversation last ran with, from its transcript's tail: the
 # last assistant message (claude) or turn context (codex). '' when unknown.
+# Claude also records every request it sends (an api-request line, its
+# params' model first; 2.1.3xx), so a conversation whose every request
+# failed - no answer to take the model from - still names its model; only
+# the main thread's requests count, a subagent's or a title's could use
+# another model.
 function Get-CcrSessionModel([object]$Session) {
     if ($Session.Tool -notin 'claude', 'codex') { return '' }   # local accounts only: never agy
     $files = @($Session.Source) + @(if ($Session.PSObject.Properties['Parts']) { @($Session.Parts) }) | Where-Object { $_ } | Select-Object -Unique
@@ -827,7 +832,10 @@ function Get-CcrSessionModel([object]$Session) {
         $lines = $text -split "`n"
         for ($i = $lines.Count - 1; $i -ge 0; $i--) {
             $l = $lines[$i]
-            $ok = if ($Session.Tool -eq 'claude') { $l.Contains('"type":"assistant"') } else { $l.Contains('"turn_context"') }
+            $ok = if ($Session.Tool -eq 'claude') {
+                $l.Contains('"type":"assistant"') -or ($l.Contains('"type":"api-request"') -and ($l.Contains('"querySource":"repl_main_thread"') -or -not $l.Contains('"querySource"')))
+            }
+            else { $l.Contains('"turn_context"') }
             if (-not $ok) { continue }
             $m = [regex]::Match($l, '"model":"([^"]+)"')
             if (-not $m.Success -or $m.Groups[1].Value -eq '<synthetic>') { continue }
@@ -7919,11 +7927,14 @@ function Resume-CcSessions {
             # A local account (Ollama only): the model the conversation last
             # ran with, unless Shift+Enter picked another; checked here against
             # the account it opens under - the one Tab moves it to, if any.
+            # None there (an old claude, nothing recorded yet): the model last
+            # picked for that account on this PC, as Ctrl+N offers first.
             if (-not $lm) { $lm = Get-CcrSessionModel $s }
             $own = @($pool | Where-Object { $_.Local -and $_.Label -eq $s.Root })[0]
             $lroot = if ($moveTo) { $moveTo } else { $own }
+            if (-not $lm -and $lroot) { $lm = Get-CcrLocalLastModel $s.Tool $lroot.Label }
             $bad = if (-not $lroot) { "ccr: the local account '$($s.Root)' is no longer in ccr.json" }
-            elseif (-not $lm) { "ccr: no model found in the transcript - Shift+Enter (or Ctrl+E) picks one" }
+            elseif (-not $lm) { "ccr: no model found in the transcript, and none picked for '$($lroot.Label)' on this PC yet - Shift+Enter (or Ctrl+E) picks one" }
             else { Get-CcrLocalProblem $s.Tool $lroot $lm -Refresh }
             if ($bad) { Write-Warning "$bad   '$($s.Title)' skipped$(if ($moveTo) { ', not moved' })."; continue }
             # Moving it where it travels further than before: from its next

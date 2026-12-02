@@ -1078,10 +1078,24 @@ def local_env(tool: str, model: str) -> dict:
                                "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")}
 
 
+def _model_line(tool: str, line: str) -> bool:
+    """A transcript line that names the model a turn ran with: claude's
+    assistant message, or a request of its main thread (api-request, params'
+    model first; 2.1.3xx), codex's turn context."""
+    if tool != "claude":
+        return '"turn_context"' in line
+    return '"type":"assistant"' in line or ('"type":"api-request"' in line and (
+        '"querySource":"repl_main_thread"' in line or '"querySource"' not in line))
+
+
 def session_model(s) -> str:
     """The model a conversation last ran with, from its transcript's tail:
     the last assistant message (claude) or turn context (codex). ''.
-    Local accounts only: never agy."""
+    Claude also records every request it sends (an api-request line), so a
+    conversation whose every request failed - no answer to take the model
+    from - still names its model; only the main thread's requests count, a
+    subagent's or a title's could use another model. Local accounts only:
+    never agy."""
     if s.tool not in ("claude", "codex"):
         return ""
     best, best_ts = "", ""
@@ -1093,7 +1107,7 @@ def session_model(s) -> str:
         except Exception:
             continue
         for line in reversed(text.split("\n")):
-            if ('"type":"assistant"' if s.tool == "claude" else '"turn_context"') not in line:
+            if not _model_line(s.tool, line):
                 continue
             m = re.search(r'"model":"([^"]+)"', line)
             if not m or m.group(1) == "<synthetic>":
@@ -4911,11 +4925,16 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
             # A local account (Ollama only): the model the conversation last
             # ran with, unless Ctrl-E picked another; checked here against the
             # account it opens under - the one Ctrl-O moves it to, if any.
+            # None there (an old claude, nothing recorded yet): the model last
+            # picked for that account on this computer, as Ctrl-N offers first.
             model = s.model_override or session_model(s)
             own = next((r for r in ctx.roots(s.tool, all_=True) if r.local and r.label == s.root), None)
             lroot = move_to or own
+            if not model and lroot:
+                model = local_last_model(s.tool, lroot.label)
             bad = (f"ccr: the local account '{s.root}' is no longer in ccr.json" if not lroot
-                   else "ccr: no model found in the transcript - Ctrl-E picks one" if not model
+                   else f"ccr: no model found in the transcript, and none picked for '{lroot.label}' on this "
+                        "computer yet - Ctrl-E picks one" if not model
                    else local_problem(s.tool, lroot, model, refresh=True, repair=not dry))
             if bad:
                 print(f"{bad}   '{s.title}' skipped{', not moved' if move_to else ''}.", file=sys.stderr)
