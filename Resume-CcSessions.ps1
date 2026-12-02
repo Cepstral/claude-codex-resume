@@ -2077,14 +2077,54 @@ function Get-CcrAgyRunningMap {
     $map
 }
 
+# agy sets the terminal's title only through a `title` command in its
+# settings, run at every change of state with the session as JSON on stdin:
+# without one the tab keeps the title ccr gave it at the start, and a
+# /rename never shows. So ccr hands each agy it starts one, for that session
+# only (--settings <file>, never agy's own settings.json), printing
+# "agy · <the conversation's title>" - not when agy's settings.json has a
+# title of its own. agy runs it with cmd /c on Windows and sh -c elsewhere;
+# the Windows one holds no double quote and none of & | < > ^ %, so it reads
+# the same however agy quotes it for cmd.
+$script:CcrAgyTitleScript = @'
+$i=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.UTF8Encoding]::new($false)).ReadToEnd(); $t=try{([string](ConvertFrom-Json $i).conversation_title).Trim()}catch{''}; if(-not $t){$t='new'}; $b=[Text.UTF8Encoding]::new($false).GetBytes('agy '+[char]0xB7+' '+$t); $o=[Console]::OpenStandardOutput(); $o.Write($b,0,$b.Length); $o.Flush()
+'@
+function Get-CcrAgyTitleArgs {
+    $own = Join-Path (Get-CcrAgyRoot) 'settings.json'
+    if (Test-Path -LiteralPath $own) {
+        $raw = try { Get-Content -LiteralPath $own -Raw -ErrorAction Stop } catch { '' }
+        $j = try { $raw | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+        if (($j -and $j.PSObject.Properties['title']) -or (-not $j -and "$raw" -match '"title"\s*:')) { return @() }
+    }
+    $state = Get-CcrStatePath
+    if (-not $state) { return @() }
+    $file = Join-Path (Split-Path -Parent $state) 'agy-title.json'
+    $cmd = if ($IsWindows) { "pwsh -NoLogo -NoProfile -NonInteractive -Command $script:CcrAgyTitleScript" }
+    else { "pwsh -NoLogo -NoProfile -NonInteractive -Command '$($script:CcrAgyTitleScript.Replace("'", '"'))'" }
+    $json = [ordered]@{ title = [ordered]@{ type = 'command'; command = $cmd } } | ConvertTo-Json -Depth 3
+    if (-not $WhatIfPreference) {
+        try {
+            $have = if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -Raw -ErrorAction Stop } else { '' }
+            if ($have -ne $json) {
+                New-Item -ItemType Directory -Path (Split-Path -Parent $file) -Force -WhatIf:$false | Out-Null
+                Set-Content -LiteralPath $file -Value $json -NoNewline -Encoding utf8NoBOM -ErrorAction Stop -WhatIf:$false
+            }
+        }
+        catch { return @() }
+    }
+    @('--settings', $file)
+}
+
 # agy's conversations, one row each, with the fields of claude's and codex's.
 # agy keeps one SQLite database per conversation (conversations/<id>.db) and
-# an index of them all, conversation_summaries.db. Its search table
-# conversations_fts has a header row per conversation (chunk_index -1: title,
-# workspace, last change, archived) - what agy's own /resume list reads, in
-# agy 1.5.22 - and conversation_parents ties a subagent's conversation to its
-# parent. Subagents and archived conversations are left out; one without a
-# title (print mode makes none) is named by its first prompt.
+# an index of them all, conversation_summaries.db. Its table
+# conversation_summaries has a row per conversation as soon as it starts
+# (title - the /rename one too -, first prompt, workspace_uris, last change,
+# parent for a subagent); the search table conversations_fts gets a header
+# row (chunk_index -1, with an archived flag) only when agy indexes it, later.
+# Both are read, the summaries first (agy 1.5.22); conversation_parents ties a
+# subagent's conversation to its parent. Subagents and archived conversations
+# are left out; one without a title is named by its first prompt.
 function Get-CcrAgySession {
     [CmdletBinding()]
     param([hashtable]$Running = $null)
@@ -2093,29 +2133,43 @@ function Get-CcrAgySession {
     if (-not (Test-Path -LiteralPath $index)) { return @() }
     try {
         $res = Read-CcrSqliteSnapshot -Path $index -Queries @(
+            @{ Sql = 'SELECT conversation_id, title, preview, workspace_uris, last_modified_time, parent_conversation_id, nesting_depth FROM conversation_summaries'; Columns = 7 }
             @{ Sql = 'SELECT conversation_id, title, workspace, last_modified_time, archived FROM conversations_fts WHERE chunk_index = -1'; Columns = 5 }
             @{ Sql = 'SELECT conversation_id FROM conversation_parents'; Columns = 1 }
             @{ Sql = 'SELECT conversation_id, substr(user_body, 1, 400) FROM conversations_fts WHERE chunk_index = 0'; Columns = 2 }
         )
     }
     catch { Write-Verbose "ccr: agy's index is unreadable: $_"; return @() }
-    if ($null -eq $res[0]) { Write-Verbose "ccr: agy's index has no conversations_fts table - a newer agy? (docs/agy.md)"; return @() }
-    $children = @{}
-    foreach ($r in @($res[1])) { if ($r) { $children["$($r[0])"] = $true } }
+    if ($null -eq $res[0] -and $null -eq $res[1]) { Write-Verbose "ccr: agy's index has neither conversation_summaries nor conversations_fts - a newer agy? (docs/agy.md)"; return @() }
+    $skip = @{}
+    foreach ($r in @($res[2])) { if ($r) { $skip["$($r[0])"] = $true } }
+    foreach ($r in @($res[1])) { if ($r -and "$($r[4])" -eq '1') { $skip["$($r[0])"] = $true } }
     $first = @{}
-    foreach ($r in @($res[2])) { if ($r -and $r[1]) { $first["$($r[0])"] = ("$($r[1])" -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1) } }
+    foreach ($r in @($res[3])) { if ($r -and $r[1]) { $first["$($r[0])"] = ("$($r[1])" -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1) } }
+    # id -> title, folder, time: the summaries first, then what only the
+    # search table has.
+    $rows = [ordered]@{}
+    foreach ($r in @($res[0])) {
+        if (-not $r) { continue }
+        if ("$($r[5])" -or ("$($r[6])" -and "$($r[6])" -ne '0')) { $skip["$($r[0])"] = $true; continue }   # a subagent's
+        $t = if ("$($r[1])".Trim()) { "$($r[1])" } else { "$($r[2])" }
+        $rows["$($r[0])"] = @($t, "$($r[3])", "$($r[4])")
+    }
+    foreach ($r in @($res[1])) {
+        if ($r -and -not $rows.Contains("$($r[0])")) { $rows["$($r[0])"] = @("$($r[1])", "$($r[2])", "$($r[3])") }
+    }
     $running = if ($null -ne $Running) { $Running } else { Get-CcrAgyRunningMap }
     $convDir = Join-Path $root 'conversations'
-    $out = foreach ($r in $res[0]) {
-        $id = "$($r[0])"
-        if ($id -notmatch $script:CcrAgyIdRe -or $children.ContainsKey($id) -or "$($r[4])" -eq '1') { continue }
+    $out = foreach ($id in $rows.Keys) {
+        if ($id -notmatch $script:CcrAgyIdRe -or $skip.ContainsKey($id)) { continue }
+        $v = $rows[$id]
         $db = Join-Path $convDir "$id.db"
-        $title = ConvertTo-CcrTitle "$($r[1])"
+        $title = ConvertTo-CcrTitle $v[0]
         if (-not $title -and $first.ContainsKey($id)) { $title = ConvertTo-CcrTitle $first[$id] }
         if (-not $title) { $title = '(session)' }
-        $cwd = ConvertFrom-CcrAgyWorkspace "$($r[2])"
+        $cwd = ConvertFrom-CcrAgyWorkspace $v[1]
         if (-not $cwd) { $cwd = $HOME }
-        $last = ConvertFrom-CcrAgyTime "$($r[3])"
+        $last = ConvertFrom-CcrAgyTime $v[2]
         if (-not $last) { $last = if (Test-Path -LiteralPath $db) { (Get-Item -LiteralPath $db).LastWriteTimeUtc } else { [datetime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) } }
         [pscustomobject]@{
             Tool         = 'agy'
@@ -7761,7 +7815,8 @@ function Resume-CcSessions {
         if ($miss) { Write-Warning $miss; return }
         # A local account (Ollama only): checked again right before the start,
         # with its model; what the agent writes in a synced folder syncs.
-        $newArgs = @(if ($newTool -eq 'claude' -and $newName) { '--name', $newName })
+        $newArgs = @(if ($newTool -eq 'claude' -and $newName) { '--name', $newName }
+            if ($newTool -eq 'agy') { Get-CcrAgyTitleArgs })
         $newVars = $null
         if ($newRoot -and $newRoot.Local) {
             $newModel = if ($single.PSObject.Properties['NewSessionModel']) { "$($single.NewSessionModel)" } else { '' }
@@ -7837,7 +7892,7 @@ function Resume-CcSessions {
         $argv = @(switch ($s.Tool) {
                 'claude' { if ($forkName) { 'claude', '--resume', $s.SessionId, '--fork-session', '--name', $forkName } else { 'claude', '--resume', $s.SessionId } }
                 'codex' { if ($forkName) { 'codex', 'resume', '<copy>' } else { 'codex', 'resume', $s.SessionId } }
-                'agy' { 'agy', '--conversation', $s.SessionId }
+                'agy' { @('agy', '--conversation', $s.SessionId) + @(Get-CcrAgyTitleArgs) }
             })
         $lm = if ($s.PSObject.Properties['LaunchModel']) { "$($s.LaunchModel)" } else { '' }
         $le = if ($s.PSObject.Properties['LaunchEffort']) { "$($s.LaunchEffort)" } else { '' }

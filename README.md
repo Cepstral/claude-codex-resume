@@ -353,6 +353,7 @@ Google's [Antigravity CLI](https://antigravity.google) (`agy`) is the third tool
 
 - **One account.** agy keeps one signed-in account per user, in the system keychain, and nothing moves its data dir: no accounts, no `Tab` between accounts, no local accounts, no `@host`.
 - **A copy (`Ctrl+Y`)** is made inside agy, with `/fork`.
+- **The tab's title** follows the conversation's, `/rename` included, as with Claude Code. agy changes a window title only through a `title` command in its settings, so ccr starts it with one for that session only (`--settings`, a file next to `ccr.state.json`; agy's own `settings.json` is not touched). A `title` of your own in agy's `settings.json` wins.
 - **Token usage (`Ctrl+K` / `Ctrl+J`)** is not read yet; `/usage` inside agy shows the quota.
 - agy keeps its conversations in SQLite databases (`~/.gemini/antigravity-cli`): ccr reads a copy of its index and never writes there. Such files must not sit in OneDrive, so each PC lists only its own agy conversations.
 

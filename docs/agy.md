@@ -9,6 +9,7 @@ Windows. Facts below are marked **verified** (seen on a machine), **docs**
 
 - [x] Plan, docs and `--help` read; binary scanned (2026-12-02)
 - [x] The index schema, from the binary; a fixture with it lists as expected (2026-12-02)
+- [x] First real data (ALBUS, 2026-12-02, one conversation renamed with `/rename`): the list comes from `conversation_summaries`, not from the search table, which stayed empty; `agy models`' real output; the window title
 - [ ] Phase 0: probes after a real sign-in (see "Open questions")
 - [ ] Check B: does Google sync local conversations across computers by itself?
 - [x] Phase 1 (PowerShell): no two-way `claude` / else-`codex` branch left on a path an agy row reaches; `Get-CcrToolColor`, `$script:CcrToolNames`
@@ -35,10 +36,13 @@ Windows. Facts below are marked **verified** (seen on a machine), **docs**
   Unix script stops on any option it does not know, so on a Mac it runs as
   published. Both refuse to run again over an installed binary: updates are
   `agy update` (and agy updates itself in the background).
-- **Models**: `agy models` lists them as text (no JSON); ccr reads the first
-  word of each line that looks like a model id. Slugs seen in the binary:
-  `gemini-4-hydrogen-low`, `gemini-4-argon-medium`, `gemini-3.8-flash-high`,
-  `claude-sonnet-5-5-max`... (Google also serves Claude models).
+- **Models**: `agy models` lists them as text (no JSON): a first line
+  `Fetching available models...`, then `<slug><TAB><display name>` per model
+  (verified: `gemini-4-hydrogen-high	Gemini 4 Hydrogen (High)`, and `-xhigh`,
+  `-medium`, `-low`); ccr reads the first word of each line that looks like a
+  model id. Other slugs seen in the binary: `gemini-4-argon-medium`,
+  `gemini-3.8-flash-high`, `claude-sonnet-5-5-max`... (Google also serves
+  Claude models).
 - **Data**: `~/.gemini/antigravity-cli/` - `settings.json` (camelCase keys,
   e.g. `pickerGrouping`), `conversations/` (one SQLite database per
   conversation, `<id>.db` plus `-wal`/`-shm`; all kept since ~1.5, before only
@@ -46,10 +50,27 @@ Windows. Facts below are marked **verified** (seen on a machine), **docs**
   `cache/last_conversations.json` (workspace path -> last conversation id),
   `cache/projects.json` (binary, changelog, docs). The sign-in lives in the OS
   keyring (Windows Credential Manager, macOS Keychain).
-- **The index** (`conversation_summaries.db`, binary): the summary store
-  (table `conversation_summaries`: `conversation_id, title, preview,
-  step_count, parent_conversation_id, raw_summary, group_id`, made by gorm)
-  and the search index agy's `/resume` reads:
+- **The index** (`conversation_summaries.db`): the summary store, which ccr
+  lists from, and a search index.
+
+  **`conversation_summaries`** (made by gorm; verified) has a row per
+  conversation as soon as it starts: `conversation_id, title, preview,
+  step_count, last_modified_time, workspace_uris, status, source, project_id,
+  agent_name, parent_conversation_id, nesting_depth, battle_id,
+  winning_conversation_id, not_fully_idle, killed, last_user_input_time,
+  last_user_input_step_index, app_data_dir, raw_summary, group_id`. Seen on
+  the first real conversation: `title` = the `/rename` name (`preview` held
+  it too), `last_modified_time` = text, UTC, 7 decimals
+  (`2026-12-02 20:23:10.4313031+00:00`), `workspace_uris` = a JSON list of
+  `file:///C:/Users/...` URIs, `status` = `CASCADE_RUN_STATUS_IDLE`,
+  `project_id` = `default-cli-project`, `app_data_dir` = `antigravity-cli`,
+  `parent_conversation_id` empty and `nesting_depth` 0 (a subagent has a
+  parent), `raw_summary` a protobuf.
+
+  **The search index** below was still **empty** after that conversation (a
+  title, one prompt, closed): agy fills it later (headless runs never build
+  it, changelog 1.5.x), so ccr reads it only for what the summaries lack - its
+  `archived` flag, and conversations that would be there alone:
 
   ```sql
   CREATE VIRTUAL TABLE conversations_fts USING fts5(
@@ -68,9 +89,8 @@ Windows. Facts below are marked **verified** (seen on a machine), **docs**
   c.archived, COALESCE(p.parent_id, '') FROM conversations_fts c LEFT JOIN
   conversation_parents p ON ... WHERE c.chunk_index = -1`. Windows'
   winsqlite3 (3.53) and Python's sqlite3 both have FTS5 (verified).
-  Still to see on real data: the unit of `last_modified_time` and whether
-  `workspace` is a path or a `file://` URI (ccr reads both), what a fork
-  looks like (a row of its own, or a child in `conversation_parents`).
+  Still to see on real data: what a fork looks like (a row of its own, or a
+  child), and an archived conversation in the summaries.
 - **One account per OS user**: no variable or flag moves the data dir (no
   CLAUDE_CONFIG_DIR / CODEX_HOME counterpart; `AGY_ACCOUNT` picks a *plugin*
   account, `ANTIGRAVITY_EXECUTABLE_DATA_DIR` is for sidecars - binary).
@@ -107,6 +127,12 @@ Windows. Facts below are marked **verified** (seen on a machine), **docs**
   `/rename` (works before the first message), `/fork`, both TUI commands;
   slash commands expand in print mode unless `--disable-slash-commands`.
 - **Quota**: `agy usage [--json]` (5-hour and weekly limits per model group).
+- **Window title**: agy changes it only through a `title` command in its
+  settings (`{"title": {"type": "command", "command": "..."}}`), run with
+  `cmd /c` (Windows) or `sh -c` at every change of state, the session as JSON
+  on stdin (`conversation_title`, `conversation_id`, `agent_state`, `cwd`...,
+  the status line's payload), its stdout becoming the title (docs: /docs/cli/title).
+  Without one, "the CLI doesn't change the window title". `/title` toggles it.
 - **Telemetry**: an account toggle in `/config` ("interactions ... for
   improving Antigravity and models"). agy is never offered for local accounts.
 
@@ -114,7 +140,8 @@ Windows. Facts below are marked **verified** (seen on a machine), **docs**
 
 | ccr | with agy | status |
 |---|---|---|
-| list: title, folder, age | the header rows of `conversations_fts`, from a copy of the index (db + wal + shm, as for codex's catalog); subagents and archived ones left out; untitled: the first line of the first prompt | done, to check on real data |
+| list: title, folder, age | the rows of `conversation_summaries`, then the header rows of `conversations_fts` it lacks, from a copy of the index (db + wal + shm, as for codex's catalog); subagents and archived ones left out; untitled: its preview, else the first line of the first prompt | done, checked on a real conversation |
+| tab title | ccr starts agy with `--settings <file>` (next to `ccr.state.json`) holding a `title` command that prints `agy · <conversation_title>` (`agy · new` before it has one), so `/rename` shows in the tab as with claude; the PowerShell edition's command is a `pwsh -Command` line with no double quote and none of `& \| < > ^ %`, ccr.py's on macOS / Linux `python3 -c`; not when agy's own `settings.json` has a `title` | done; a run costs ~0.4 s of pwsh |
 | Enter | `agy --conversation <id>` in its folder (skipped when the folder is gone, like claude); others as tabs | done |
 | `run`, Ctrl+F, Ctrl+X | the agy process whose command line carries the id (`--conversation`/`--resume`/`-r`), like codex; one started fresh is not seen | done; better: phase 0 |
 | Ctrl+N | a row `agy` (key `a`), no name (`/rename` inside), no account step | done |
@@ -154,9 +181,8 @@ PCs asks which one to keep. Opt-in through `ccr.json`.
 
 ## Open questions (phase 0)
 
-1. The index schema is known (above, from the binary); still to see: the
-   unit of `last_modified_time`, the form of `workspace`, forks, and the
-   schema of `conversations/<id>.db` (model, steps) for Ctrl+K / Ctrl+J.
+1. The index schema is known (above); still to see: forks, and the schema
+   of `conversations/<id>.db` (model, steps) for Ctrl+K / Ctrl+J.
 2. Reading the live index: ccr copies db + wal + shm first, as for codex's
    catalog (done); check that agy never minds.
 3. `-p` with the prompt on stdin (text) vs `--input-format stream-json`;

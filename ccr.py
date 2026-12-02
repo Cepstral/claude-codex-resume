@@ -2283,7 +2283,9 @@ def agy_time(raw):
     try:
         n = float(raw)
     except (TypeError, ValueError):
-        return parse_ts(str(raw)) if raw else None
+        # "2026-12-02 20:23:10.4313031+00:00": fromisoformat before
+        # Python 3.11 takes at most 6 digits of a second.
+        return parse_ts(re.sub(r"(\.\d{6})\d+", r"\1", str(raw))) if raw else None
     if not n > 0:
         return None
     ms = n / 1e6 if n > 1e17 else n / 1e3 if n > 1e14 else n if n > 1e11 else n * 1e3
@@ -2340,22 +2342,81 @@ def agy_running() -> dict:
     return m
 
 
+# agy sets the terminal's title only through a `title` command in its
+# settings, run at every change of state with the session as JSON on stdin:
+# without one the tab keeps the title ccr gave it at the start, and a /rename
+# never shows. So ccr hands each agy it starts one, for that session only
+# (--settings <file>, never agy's own settings.json), printing "agy · <the
+# conversation's title>" - not when agy's settings.json has a title of its
+# own. agy runs it with sh -c, or cmd /c on Windows, where it is the
+# PowerShell edition's command (no double quote, none of & | < > ^ %, so it
+# reads the same however agy quotes it for cmd).
+AGY_TITLE_PY = ('import json,sys\n'
+                'try:\n'
+                '    t=str(json.loads(sys.stdin.read()).get("conversation_title") or "").strip()\n'
+                'except Exception:\n'
+                '    t=""\n'
+                r'sys.stdout.buffer.write(("agy \u00b7 " + (t or "new")).encode("utf-8"))')
+AGY_TITLE_PS = ("$i=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.UTF8Encoding]::new($false))"
+                ".ReadToEnd(); $t=try{([string](ConvertFrom-Json $i).conversation_title).Trim()}catch{''}; "
+                "if(-not $t){$t='new'}; $b=[Text.UTF8Encoding]::new($false).GetBytes('agy '+[char]0xB7+' '+$t); "
+                "$o=[Console]::OpenStandardOutput(); $o.Write($b,0,$b.Length); $o.Flush()")
+
+
+def agy_title_args(write: bool) -> list:
+    """['--settings', <file>] giving the agy about to start its title command
+    (above); [] when agy's own settings.json has a title, or the file cannot
+    be written. write=False (a dry run) only names the file."""
+    own = agy_root() / "settings.json"
+    if own.is_file():
+        try:
+            raw = own.read_text(encoding="utf-8-sig")
+        except OSError:
+            raw = ""
+        try:
+            j = json.loads(raw)
+        except ValueError:
+            j = None
+        if (isinstance(j, dict) and "title" in j) or (not isinstance(j, dict) and re.search(r'"title"\s*:', raw)):
+            return []
+    if os.name == "nt":
+        if not shutil.which("pwsh"):
+            return []
+        cmd = "pwsh -NoLogo -NoProfile -NonInteractive -Command " + AGY_TITLE_PS
+    else:
+        cmd = f"{shlex.quote(sys.executable or 'python3')} -c {shlex.quote(AGY_TITLE_PY)}"
+    path = state_path().parent / "agy-title.json"
+    data = json.dumps({"title": {"type": "command", "command": cmd}}, indent=4)
+    if write:
+        try:
+            if not path.is_file() or path.read_text(encoding="utf-8") != data:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(data, encoding="utf-8")
+        except OSError:
+            return []
+    return ["--settings", str(path)]
+
+
 def agy_sessions(running: dict = None) -> list:
     """agy's conversations, one row each, with the fields of claude's and
     codex's. agy keeps one SQLite database per conversation
     (conversations/<id>.db) and an index of them all,
-    conversation_summaries.db. Its search table conversations_fts has a
-    header row per conversation (chunk_index -1: title, workspace, last
-    change, archived) - what agy's own /resume list reads, in agy 1.5.22 -
-    and conversation_parents ties a subagent's conversation to its parent.
-    Subagents and archived conversations are left out; one without a title
-    (print mode makes none) is named by its first prompt."""
+    conversation_summaries.db. Its table conversation_summaries has a row per
+    conversation as soon as it starts (title - the /rename one too -, first
+    prompt, workspace_uris, last change, parent for a subagent); the search
+    table conversations_fts gets a header row (chunk_index -1, with an
+    archived flag) only when agy indexes it, later. Both are read, the
+    summaries first (agy 1.5.22); conversation_parents ties a subagent's
+    conversation to its parent. Subagents and archived conversations are left
+    out; one without a title is named by its first prompt."""
     root = agy_root()
     index = root / "conversation_summaries.db"
     if not index.is_file():
         return []
     try:
-        heads, parents, firsts = sqlite_snapshot(index, [
+        sums, heads, parents, firsts = sqlite_snapshot(index, [
+            "SELECT conversation_id, title, preview, workspace_uris, last_modified_time, parent_conversation_id, "
+            "nesting_depth FROM conversation_summaries",
             "SELECT conversation_id, title, workspace, last_modified_time, archived FROM conversations_fts WHERE chunk_index = -1",
             "SELECT conversation_id FROM conversation_parents",
             "SELECT conversation_id, substr(user_body, 1, 400) FROM conversations_fts WHERE chunk_index = 0"])
@@ -2363,20 +2424,32 @@ def agy_sessions(running: dict = None) -> list:
         if os.environ.get("CCR_DEBUG"):
             print(f"ccr: agy's index is unreadable: {e}", file=sys.stderr)
         return []
-    if heads is None:
+    if sums is None and heads is None:
         if os.environ.get("CCR_DEBUG"):
-            print("ccr: agy's index has no conversations_fts table - a newer agy? (docs/agy.md)", file=sys.stderr)
+            print("ccr: agy's index has neither conversation_summaries nor conversations_fts - a newer agy? "
+                  "(docs/agy.md)", file=sys.stderr)
         return []
-    children = {r[0] for r in parents or [] if r[0]}
+    skip = {r[0] for r in parents or [] if r[0]}
+    skip |= {r[0] for r in heads or [] if (r[4] or "") == "1"}
     first = {}
     for cid, body in firsts or []:
         if body:
             first[cid] = next((ln for ln in body.split("\n") if ln.strip()), "")
+    # id -> title, folder, time: the summaries first, then what only the
+    # search table has.
+    rows = {}
+    for cid, title, preview, ws, t, parent, depth in sums or []:
+        if parent or (depth and depth != "0"):     # a subagent's
+            skip.add(cid)
+            continue
+        rows[cid] = (title if (title or "").strip() else preview, ws, t)
+    for cid, title, ws, t, _arch in heads or []:
+        rows.setdefault(cid, (title, ws, t))
     running = agy_running() if running is None else running
     out = []
-    for cid, title, ws, t, arch in heads:
+    for cid, (title, ws, t) in rows.items():
         cid = cid or ""
-        if not AGY_ID_RE.match(cid) or cid in children or (arch or "") == "1":
+        if not AGY_ID_RE.match(cid) or cid in skip:
             continue
         db = root / "conversations" / (cid + ".db")
         title = clean_title(title) or clean_title(first.get(cid)) or "(session)"
@@ -4812,6 +4885,8 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
         root_path, move_to = s.root_path, None
         tgt = s.target_root or ""
         argv, extra = resume_argv(s), None
+        if s.tool == "agy":
+            argv += agy_title_args(not dry)
         if tgt and tgt != s.root:
             move_to = next((r for r in ctx.roots(s.tool, all_=True) if r.label == tgt), None)
             if move_to and bool(move_to.local) != bool(s.local):
@@ -5163,6 +5238,8 @@ def _new_in_folder(folder: str, sessions: list, initial_name: str, dry: bool, ct
         print(miss, file=sys.stderr)
         return False
     argv = ["claude", "--name", name] if (tool == "claude" and name) else [tool]
+    if tool == "agy":
+        argv += agy_title_args(not dry)
     rp = root.path if root else ""
     extra = None
     if root and root.local:
