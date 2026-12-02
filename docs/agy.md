@@ -137,7 +137,15 @@ same wording as claude / codex events, identical in both scripts.
 
 **Other PCs**: the live SQLite store must never sit in OneDrive (`.db`,
 `-wal`, `-shm` are uploaded at different times; `-shm` is shared memory).
-First check whether Google syncs conversations itself (check B). If not:
+First check whether Google syncs conversations itself (check B). What the
+changelog says (2026-12-02, agy 1.5.22) points to **no**: the `/resume`
+picker's `Other` tab imports conversations of the Antigravity desktop app
+on the same machine ("importing SQLite conversation from Antigravity 2.0 to
+CLI"); only `--remote-agent` sessions keep "cloud conversations", in a
+remote project, with the agent running in Google's cloud on uploaded files,
+not on this PC's folders; Remote Control follows a live session from
+another device and ends with it. Nothing syncs local conversations. Still
+to confirm on two PCs signed in to the same account. If not:
 consistent single-file snapshots (`VACUUM INTO` / the backup API) written to a
 shared folder when ccr runs and when an agy session ccr opened ends, one small
 index per PC, imported into the local store when opened on another PC
