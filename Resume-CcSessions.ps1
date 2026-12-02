@@ -361,6 +361,22 @@ function Get-CcrCodexRoot {
     if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
 }
 
+# Antigravity CLI's data dir (v0.103): settings.json, conversations/ (one
+# SQLite database per conversation) and its caches. agy has no variable that
+# moves it, and keeps one signed-in account per OS user (in the OS keyring).
+function Get-CcrAgyRoot { Join-Path $HOME '.gemini/antigravity-cli' }
+# One unlabeled root, the way claude and codex look without ccr.json; never
+# taken from ccr.json, since a second dir would not get a second account.
+function Get-CcrAgyRoots { [pscustomobject]@{ Label = ''; Path = (Get-CcrAgyRoot); Default = $true; Local = $false; OllamaUrl = '' } }
+
+# The tools ccr knows, in the order of every list, table and page (v0.103).
+# A branch on a tool name names every tool it handles: an `else` never means
+# "the other one", so a third tool cannot slip into a claude or codex path.
+$script:CcrToolNames = @('claude', 'codex', 'agy')
+function Get-CcrToolColor([string]$Tool) {
+    switch ($Tool) { 'claude' { "`e[38;5;208m" } 'codex' { "`e[36m" } 'agy' { "`e[38;5;33m" } default { "`e[39m" } }
+}
+
 # Parsed ccr.json (or $null when absent/unreadable).
 function Get-CcrConfig {
     $cfgPath = $script:CcrConfigPath
@@ -794,6 +810,7 @@ function Get-CcrLocalEnv([string]$Tool, [string]$Model) {
 # The model a conversation last ran with, from its transcript's tail: the
 # last assistant message (claude) or turn context (codex). '' when unknown.
 function Get-CcrSessionModel([object]$Session) {
+    if ($Session.Tool -notin 'claude', 'codex') { return '' }   # local accounts only: never agy
     $files = @($Session.Source) + @(if ($Session.PSObject.Properties['Parts']) { @($Session.Parts) }) | Where-Object { $_ } | Select-Object -Unique
     $best = ''; $bestTs = ''
     foreach ($f in $files) {
@@ -1940,6 +1957,184 @@ function Get-CcrCodexSession {
 }
 
 # =============================================================================
+#  agy - Antigravity CLI (v0.103)
+# =============================================================================
+
+# The rows of a few queries on a live SQLite database, read from a copy: the
+# database and its -wal / -shm go to a temp name first (as codex's catalog
+# does above), so ccr never opens the tool's own files. $Queries: @{ Sql;
+# Columns }. One list of rows per query, a row being its columns as text
+# ($null for NULL); $null in place of a query that would not prepare (a
+# table missing in that version). Throws when the copy cannot be made or
+# opened.
+function Read-CcrSqliteSnapshot {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][object[]]$Queries)
+    Initialize-CcrSqlite
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "ccr-$PID-$([IO.Path]::GetFileName($Path))"
+    Copy-Item -LiteralPath $Path -Destination $tmp -Force -ErrorAction Stop -WhatIf:$false -Confirm:$false
+    foreach ($ext in '-wal', '-shm') {
+        $side = $Path + $ext
+        if (Test-Path -LiteralPath $side) { Copy-Item -LiteralPath $side -Destination ($tmp + $ext) -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+        else { Remove-Item -LiteralPath ($tmp + $ext) -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+    }
+    $results = [System.Collections.Generic.List[object]]::new()
+    try {
+        $db = [IntPtr]::Zero
+        if ([CcrSqlite]::sqlite3_open_v2($tmp, [ref]$db, 2, [IntPtr]::Zero) -ne 0) { throw "the copy of $Path would not open" }
+        try {
+            foreach ($q in $Queries) {
+                $stmt = [IntPtr]::Zero
+                if ([CcrSqlite]::sqlite3_prepare_v2($db, $q.Sql, -1, [ref]$stmt, [IntPtr]::Zero) -ne 0) { $results.Add($null); continue }
+                $rows = [System.Collections.Generic.List[object]]::new()
+                try {
+                    while ([CcrSqlite]::sqlite3_step($stmt) -eq 100) {
+                        $row = [string[]]::new($q.Columns)
+                        for ($c = 0; $c -lt $q.Columns; $c++) { $row[$c] = [Runtime.InteropServices.Marshal]::PtrToStringUTF8([CcrSqlite]::sqlite3_column_text($stmt, $c)) }
+                        $rows.Add($row)
+                    }
+                }
+                finally { [void][CcrSqlite]::sqlite3_finalize($stmt) }
+                $results.Add($rows)
+            }
+        }
+        finally { [void][CcrSqlite]::sqlite3_close_v2($db) }
+    }
+    finally {
+        foreach ($ext in '', '-wal', '-shm') { Remove-Item -LiteralPath ($tmp + $ext) -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+    }
+    , $results
+}
+
+# A time from agy's index -> UTC: Unix time in seconds, milliseconds,
+# microseconds or nanoseconds (told apart by size), or an ISO string; $null
+# when it is missing, zero or unreadable.
+function ConvertFrom-CcrAgyTime([string]$Raw) {
+    $ic = [Globalization.CultureInfo]::InvariantCulture
+    $n = 0.0
+    if ([double]::TryParse("$Raw", [Globalization.NumberStyles]::Float, $ic, [ref]$n)) {
+        if ($n -le 0) { return $null }
+        $ms = if ($n -gt 1e17) { $n / 1e6 } elseif ($n -gt 1e14) { $n / 1e3 } elseif ($n -gt 1e11) { $n } else { $n * 1e3 }
+        try { return [DateTimeOffset]::FromUnixTimeMilliseconds([long]$ms).UtcDateTime } catch { return $null }
+    }
+    $d = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParse("$Raw", $ic, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) { return $d.UtcDateTime }
+    $null
+}
+
+# The folder of an agy conversation, from its index: a path, or a file:// URI
+# as tools built on VS Code write them (file:///c%3A/Users/...), or a JSON
+# list of either (the first counts). '' when there is none.
+function ConvertFrom-CcrAgyWorkspace([string]$Raw) {
+    $w = "$Raw".Trim()
+    if ($w.StartsWith('[')) { try { $w = "$(@($w | ConvertFrom-Json -ErrorAction Stop)[0])".Trim() } catch { } }
+    if (-not $w) { return '' }
+    if ($w -match '^file://(.*)$') {
+        # by hand: [Uri] keeps an escaped drive colon (c%3A) as /c:/...
+        $rest = [Uri]::UnescapeDataString($Matches[1])
+        $w = if ($rest.StartsWith('/')) { $rest } else { "//$rest" }   # file://server/share: a UNC path
+        if ($w -match '^/[A-Za-z]:') { $w = $w.Substring(1) }
+        if ($IsWindows) { $w = $w.Replace('/', '\') }
+    }
+    if ($IsWindows -and $w -match '^[a-z]:') { $w = $w.Substring(0, 1).ToUpperInvariant() + $w.Substring(1) }
+    $w
+}
+
+# A conversation id agy could have written; anything else is never put on a
+# command line.
+$script:CcrAgyIdRe = '^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$'
+
+# conversation id -> live agy process id, from the command lines, as for
+# codex: a conversation opened with --conversation / --resume / -r <id>
+# carries its id there; one started fresh cannot be mapped.
+function Get-CcrAgyRunningMap {
+    $map = @{}
+    try {
+        $agy = @(Get-Process -Name agy -ErrorAction SilentlyContinue)
+        if (-not $agy.Count) { return $map }
+        $procs = if ($IsWindows) {
+            $read = Get-CcrProcessCommandLine @($agy | ForEach-Object { $_.Id })
+            if ($null -ne $read) { $read }
+            else {
+                Get-CimInstance Win32_Process -Filter "Name='agy.exe'" -ErrorAction Stop |
+                    ForEach-Object { [pscustomobject]@{ Id = [int]$_.ProcessId; CommandLine = $_.CommandLine } }
+            }
+        }
+        else { $agy | ForEach-Object { [pscustomobject]@{ Id = $_.Id; CommandLine = $_.CommandLine } } }
+        foreach ($p in $procs) {
+            if ("$($p.CommandLine)" -match '(?:^|\s)(?:--conversation|--resume|-r)(?:\s+|=)"?([A-Za-z0-9][A-Za-z0-9_-]{7,63})') { $map[$Matches[1]] = $p.Id }
+        }
+    }
+    catch { }
+    $map
+}
+
+# agy's conversations, one row each, with the fields of claude's and codex's.
+# agy keeps one SQLite database per conversation (conversations/<id>.db) and
+# an index of them all, conversation_summaries.db. Its search table
+# conversations_fts has a header row per conversation (chunk_index -1: title,
+# workspace, last change, archived) - what agy's own /resume list reads, in
+# agy 1.5.22 - and conversation_parents ties a subagent's conversation to its
+# parent. Subagents and archived conversations are left out; one without a
+# title (print mode makes none) is named by its first prompt.
+function Get-CcrAgySession {
+    [CmdletBinding()]
+    param([hashtable]$Running = $null)
+    $root = Get-CcrAgyRoot
+    $index = Join-Path $root 'conversation_summaries.db'
+    if (-not (Test-Path -LiteralPath $index)) { return @() }
+    try {
+        $res = Read-CcrSqliteSnapshot -Path $index -Queries @(
+            @{ Sql = 'SELECT conversation_id, title, workspace, last_modified_time, archived FROM conversations_fts WHERE chunk_index = -1'; Columns = 5 }
+            @{ Sql = 'SELECT conversation_id FROM conversation_parents'; Columns = 1 }
+            @{ Sql = 'SELECT conversation_id, substr(user_body, 1, 400) FROM conversations_fts WHERE chunk_index = 0'; Columns = 2 }
+        )
+    }
+    catch { Write-Verbose "ccr: agy's index is unreadable: $_"; return @() }
+    if ($null -eq $res[0]) { Write-Verbose "ccr: agy's index has no conversations_fts table - a newer agy? (docs/agy.md)"; return @() }
+    $children = @{}
+    foreach ($r in @($res[1])) { if ($r) { $children["$($r[0])"] = $true } }
+    $first = @{}
+    foreach ($r in @($res[2])) { if ($r -and $r[1]) { $first["$($r[0])"] = ("$($r[1])" -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1) } }
+    $running = if ($null -ne $Running) { $Running } else { Get-CcrAgyRunningMap }
+    $convDir = Join-Path $root 'conversations'
+    $out = foreach ($r in $res[0]) {
+        $id = "$($r[0])"
+        if ($id -notmatch $script:CcrAgyIdRe -or $children.ContainsKey($id) -or "$($r[4])" -eq '1') { continue }
+        $db = Join-Path $convDir "$id.db"
+        $title = ConvertTo-CcrTitle "$($r[1])"
+        if (-not $title -and $first.ContainsKey($id)) { $title = ConvertTo-CcrTitle $first[$id] }
+        if (-not $title) { $title = '(session)' }
+        $cwd = ConvertFrom-CcrAgyWorkspace "$($r[2])"
+        if (-not $cwd) { $cwd = $HOME }
+        $last = ConvertFrom-CcrAgyTime "$($r[3])"
+        if (-not $last) { $last = if (Test-Path -LiteralPath $db) { (Get-Item -LiteralPath $db).LastWriteTimeUtc } else { [datetime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) } }
+        [pscustomobject]@{
+            Tool         = 'agy'
+            SessionId    = $id
+            Title        = $title
+            Cwd          = $cwd
+            LastActivity = $last
+            Running      = $running.ContainsKey($id)
+            ProcessId    = $running[$id]
+            # agy writes no per-process registry either: no "open on another
+            # PC", no background kind.
+            RunningOn    = ''
+            RunKind      = ''
+            RunStatus    = ''
+            RunUpdated   = $null
+            RunJobId     = ''
+            Source       = $db
+            Parts        = @($db, "$db-wal", "$db-shm")
+            Root         = ''
+            RootPath     = $root
+            Local        = $false
+            Archived     = $false
+        }
+    }
+    @($out)
+}
+
+# =============================================================================
 #  token usage (Ctrl+K column, Ctrl+J details)
 # =============================================================================
 
@@ -2075,6 +2270,8 @@ function Get-CcrSessionParts([object]$Session) {
 # page of the thread).
 function Get-CcrSessionUsage {
     param([Parameter(Mandatory)][object]$Session, [Parameter(Mandatory)][datetime]$SinceUtc)
+    # agy's per-step usage sits in its SQLite files: not read yet (docs/agy.md).
+    if ($Session.Tool -notin 'claude', 'codex') { return $null }
     $files = @(Get-CcrSessionParts $Session | ForEach-Object { Get-Item -LiteralPath $_ })
     if ($Session.Tool -eq 'claude' -and $Session.Source) {
         $side = Join-Path (Split-Path -Parent $Session.Source) $Session.SessionId
@@ -2124,7 +2321,11 @@ function Show-CcrUsagePage {
     $lines.Add("`e[1mToken usage`e[22m  $($Session.Tool) $dot $($Session.Title)")
     $lines.Add("`e[2mlast $Hours h (since $($SinceUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm'))) $dot Esc back`e[22m")
     $lines.Add("  folder:  $(Format-CcrCwd $Session.Cwd 70)$(if ($Session.Root) { "   account: $($Session.Root)" })")
-    if (-not $Usage) {
+    if ($Session.Tool -notin 'claude', 'codex') {
+        $lines.Add('')
+        $lines.Add("  `e[2m$($Session.Tool): token usage is not read yet (it sits in the conversation's database); /usage inside it shows the account's quota`e[22m")
+    }
+    elseif (-not $Usage) {
         $lines.Add('')
         $lines.Add("  `e[2mno turn in this window`e[22m")
     }
@@ -2176,7 +2377,7 @@ function Show-CcrUsagePage {
             if ($shown -ge $room) { $lines.Add("  `e[2m... $($all.Count - $shown) more`e[22m"); break }
             $me = ($e.Session.Tool -eq $Session.Tool -and $e.Session.SessionId -eq $Session.SessionId)
             $pct = (Format-CcrShare $e.Usage.Total $sum).Trim('(', ')')
-            $tc = if ($e.Session.Tool -eq 'claude') { "`e[38;5;208m" } else { "`e[36m" }
+            $tc = Get-CcrToolColor $e.Session.Tool
             $acct = if ($e.Session.Root) { " `e[35m$($e.Session.Root)`e[39m" } else { '' }
             $row = "  $(if ($me) { "`e[32m>`e[39m" } else { ' ' }) $($pct.PadLeft(4))  `e[33m$((Format-CcrTokens $e.Usage.Total).PadLeft(6))`e[39m  $tc$($e.Session.Tool.PadRight(6))`e[39m$acct  $($e.Session.Title)"
             $lines.Add($row)
@@ -2225,6 +2426,15 @@ function Remove-CcrSessionData {
         }
         return $ok
     }
+    if ($Session.Tool -eq 'agy') {
+        # agy's own command: it removes the conversation's database together
+        # with its subagents and backups. Never the files by hand - agy's
+        # background queries recreated a deleted .db as an empty one (its
+        # changelog), and the command knows where everything sits.
+        try { $null = & agy conversations clean $Session.SessionId --yes 2>&1; return ($LASTEXITCODE -eq 0) }
+        catch { return $false }
+    }
+    if ($Session.Tool -ne 'claude') { return $false }
     # Claude: the transcript plus its optional sidecar dir (custom title,
     # subagent transcripts, stored tool results).
     if (-not $Session.Source -or -not (Test-Path -LiteralPath $Session.Source)) { return $false }
@@ -2479,6 +2689,8 @@ function Restore-CcrCodexArchived([object]$Session) {
 
 function Move-CcrSessionToRoot {
     param([Parameter(Mandatory)][object]$Session, [Parameter(Mandatory)][object]$TargetRoot)
+    # agy has one account per OS user: nowhere to move to.
+    if ($Session.Tool -notin 'claude', 'codex') { throw "ccr: $($Session.Tool) conversations do not move between accounts" }
     # Local accounts (Ollama only) give and take conversations among
     # themselves only, never to or from an account that talks to a cloud.
     if ([bool]$Session.Local -ne [bool]$TargetRoot.Local) { throw "ccr: conversations never move between a local account (Ollama) and one that talks to a cloud ('$($Session.Root)' -> '$($TargetRoot.Label)')" }
@@ -2649,7 +2861,7 @@ function Show-CcrDeleteManyConfirm {
         $lines.Add("  `e[33mkept, still open: $why - close them first`e[39m")
     }
     $lines.Add('')
-    $lines.Add("  `e[2mremoved from disk, no undo (codex: via 'codex delete')`e[22m")
+    $lines.Add("  `e[2mremoved from disk, no undo (codex: via 'codex delete', agy: via 'agy conversations clean')`e[22m")
     $lines.Add('')
     $lines.Add("  `e[31m[y]`e[39m delete $($Sessions.Count)    `e[2many other key: cancel`e[22m")
     Write-CcrScreen $lines.ToArray()
@@ -2670,11 +2882,14 @@ function Show-CcrDeleteConfirm {
         $items = @(Get-CcrSessionParts $Session | ForEach-Object { Get-Item -LiteralPath $_ })
         if ($items.Count) {
             $size = Format-CcrSize ($items | Measure-Object Length -Sum).Sum
-            $tail = Read-CcrFileWindow -Path $items[-1].FullName -Bytes 64KB -From Tail   # codex: the newest page
-            $pat = if ($Session.Tool -eq 'claude') { '"lastPrompt":"((?:[^"\\]|\\.)*)"' }
-            else { '"last_agent_message":"((?:[^"\\]|\\.)*)"' }
-            $mm = [regex]::Matches($tail, $pat)
-            if ($mm.Count) { $preview = ConvertTo-CcrTitle (ConvertFrom-CcrJsonString $mm[$mm.Count - 1].Groups[1].Value) }
+            # The last prompt (claude) or reply (codex) from the transcript's
+            # tail; agy's database is no text to search.
+            $pat = switch ($Session.Tool) { 'claude' { '"lastPrompt":"((?:[^"\\]|\\.)*)"' } 'codex' { '"last_agent_message":"((?:[^"\\]|\\.)*)"' } }
+            if ($pat) {
+                $tail = Read-CcrFileWindow -Path $items[-1].FullName -Bytes 64KB -From Tail   # codex: the newest page
+                $mm = [regex]::Matches($tail, $pat)
+                if ($mm.Count) { $preview = ConvertTo-CcrTitle (ConvertFrom-CcrJsonString $mm[$mm.Count - 1].Groups[1].Value) }
+            }
         }
     }
     catch { }
@@ -2693,7 +2908,7 @@ function Show-CcrDeleteConfirm {
         $lines.Add("    ${label}: `e[2m$preview`e[22m")
     }
     $lines.Add('')
-    $lines.Add("  `e[2mremoved from disk, no undo (codex: via 'codex delete')`e[22m")
+    $lines.Add("  `e[2mremoved from disk, no undo (codex: via 'codex delete', agy: via 'agy conversations clean')`e[22m")
     $lines.Add('')
     $lines.Add("  `e[31m[y]`e[39m delete    `e[2many other key: cancel`e[22m")
 
@@ -2864,7 +3079,7 @@ function Show-CcrAccountPage {
         $lines.Add("`e[2m$([char]0x2191)$([char]0x2193) move $dot + add $dot L log in here $dot Del remove $dot S copy settings from default (claude: statusline, codex: config.toml) $dot X turn off $dot Esc back`e[22m")
         for ($i = 0; $i -lt $rows.Count; $i++) {
             $r = $rows[$i]
-            $toolColor = if ($r.Tool -eq 'claude') { "`e[38;5;208m" } else { "`e[36m" }
+            $toolColor = Get-CcrToolColor $r.Tool
             $who = $Identity["$($r.Tool)|$($r.Label)"]
             $row = "  `e[35m$((Format-CcrAcctLabel $r.Label $r.Default).PadRight($labelW))`e[39m  $toolColor$($r.Tool.PadRight(6))`e[39m  $((Format-CcrCwd $r.Path 40).PadRight($dirW))  `e[2m$("$who".PadRight($whoW))`e[22m"
             if ($i -eq $cursor) { $row = "`e[7m$row`e[27m" }
@@ -3100,18 +3315,21 @@ function Select-CcrTool {
         [string]$ClaudeNote = 'asks for a session name',
         [string]$CodexNote = 'no start name - /rename inside',
         # Ctrl+N only: a third row, a panel of agents.
-        [switch]$WithPanel
+        [switch]$WithPanel,
+        # Ctrl+N only: agy, which has no accounts to add (v0.103).
+        [switch]$WithAgy
     )
     $tools = @(
-        [pscustomobject]@{ Name = 'claude'; Label = 'claude'; Color = "`e[38;5;208m"; Note = $ClaudeNote },
-        [pscustomobject]@{ Name = 'codex'; Label = 'codex'; Color = "`e[36m"; Note = $CodexNote }
+        [pscustomobject]@{ Name = 'claude'; Label = 'claude'; Color = (Get-CcrToolColor 'claude'); Note = $ClaudeNote },
+        [pscustomobject]@{ Name = 'codex'; Label = 'codex'; Color = (Get-CcrToolColor 'codex'); Note = $CodexNote }
     )
+    if ($WithAgy) { $tools += [pscustomobject]@{ Name = 'agy'; Label = 'agy'; Color = (Get-CcrToolColor 'agy'); Note = 'Antigravity CLI - no start name, /rename inside' } }
     if ($WithPanel) { $tools += [pscustomobject]@{ Name = 'panel'; Label = 'MAP'; Color = "`e[35m"; Note = 'multi-agent panel: several agents discuss one question until they agree' } }
     $cursor = 0
     while ($true) {
         $sb = [System.Text.StringBuilder]::new()
         [void]$sb.Append("`e[H").Append($Title).Append("`e[K`n")
-        [void]$sb.Append("`e[2m$([char]0x2191)$([char]0x2193) move $([char]0x00B7) Enter choose $([char]0x00B7) c / x$(if ($WithPanel) { ' / p' }) jump $([char]0x00B7) Esc back`e[22m`e[K")
+        [void]$sb.Append("`e[2m$([char]0x2191)$([char]0x2193) move $([char]0x00B7) Enter choose $([char]0x00B7) c / x$(if ($WithAgy) { ' / a' })$(if ($WithPanel) { ' / p' }) jump $([char]0x00B7) Esc back`e[22m`e[K")
         for ($i = 0; $i -lt $tools.Count; $i++) {
             $t = $tools[$i]
             $row = "  $($t.Color)$($t.Label.PadRight(8))`e[39m `e[2m$($t.Note)`e[22m"
@@ -3128,9 +3346,10 @@ function Select-CcrTool {
             'Enter' { return $tools[$cursor].Name }
             'Escape' { return $null }
             default {
-                # First-letter shortcuts: c = claude, x = codex.
+                # First-letter shortcuts: c = claude, x = codex, a = agy.
                 if ($k.KeyChar -eq 'c') { return 'claude' }
                 if ($k.KeyChar -eq 'x') { return 'codex' }
+                if ($WithAgy -and $k.KeyChar -eq 'a') { return 'agy' }
                 if ($WithPanel -and $k.KeyChar -eq 'p') { return 'panel' }
             }
         }
@@ -3235,7 +3454,7 @@ function Select-CcrPath {
                     # the agents (-PanelOnly: Ctrl+P / ccr -Panel, the question
                     # is known, so the agents). Enter on the agents starts.
                     # Esc at any step comes back one step and repaints.
-                    $tool = if ($PanelOnly) { 'panel' } else { Select-CcrTool -WithPanel }
+                    $tool = if ($PanelOnly) { 'panel' } else { Select-CcrTool -WithPanel -WithAgy }
                     if ($tool -eq 'panel') {
                         $pc = if ($null -ne $PanelClaudeRoots) { $PanelClaudeRoots } else { $ClaudeRoots }
                         $px = if ($null -ne $PanelCodexRoots) { $PanelCodexRoots } else { $CodexRoots }
@@ -3261,6 +3480,8 @@ function Select-CcrPath {
                             if ($null -ne $model) { return [pscustomobject]@{ Path = $view[$cursor].Path; Tool = 'codex'; Name = ''; Root = $rootLabel; Model = $model } }
                         }
                     }
+                    # agy: one account and no start name (/rename inside).
+                    if ($tool -eq 'agy') { return [pscustomobject]@{ Path = $view[$cursor].Path; Tool = 'agy'; Name = ''; Root = $null; Model = '' } }
                     if ($tool -eq 'claude') {
                         $name = Read-CcrInput -Prompt 'name> ' -Text $InitialName `
                             -Hint "session name for claude $([char]0x00B7) Enter confirm (empty = auto title) $([char]0x00B7) Esc back"
@@ -3305,6 +3526,7 @@ function Select-CcrPath {
 $script:CcrInstallerUrl = @{
     claude = @{ Windows = 'https://claude.ai/install.ps1'; Unix = 'https://claude.ai/install.sh' }
     codex  = @{ Windows = 'https://chatgpt.com/codex/install.ps1'; Unix = 'https://chatgpt.com/codex/install.sh' }
+    agy    = @{ Windows = 'https://antigravity.google/cli/install.ps1'; Unix = 'https://antigravity.google/cli/install.sh' }
 }
 
 # Append to this shell's PATH the entries the registry has and it lacks. An
@@ -3332,11 +3554,12 @@ function Resolve-CcrLinkPath([string]$Path) {
 }
 
 # Where a tool comes from on this machine: path, version, and how it was
-# installed - 'native' (claude's own installer, ~\.local\bin), 'standalone'
-# (codex's own installer), 'npm', 'winget', 'brew', 'other', or '' when it
-# is not installed.
+# installed - 'native' (claude's own installer, ~\.local\bin; agy's,
+# %LOCALAPPDATA%\agy\bin or ~/.local/bin), 'standalone' (codex's own
+# installer), 'npm', 'winget', 'brew', 'other', or '' when it is not
+# installed.
 function Get-CcrToolInstall {
-    param([Parameter(Mandatory)][ValidateSet('claude', 'codex')][string]$Tool)
+    param([Parameter(Mandatory)][ValidateSet('claude', 'codex', 'agy')][string]$Tool)
     $cmd = @(Get-Command $Tool -CommandType Application, ExternalScript -ErrorAction SilentlyContinue)[0]
     if (-not $cmd) { return [pscustomobject]@{ Tool = $Tool; Path = ''; Real = ''; Version = ''; Method = '' } }
     $path = $cmd.Source
@@ -3353,6 +3576,7 @@ function Get-CcrToolInstall {
     $roam = "$([Environment]::GetFolderPath('ApplicationData'))".Replace('\', '/').ToLowerInvariant()
     $method = if ($Tool -eq 'claude' -and ($p -eq "$home2/.local/bin/claude.exe" -or $p -eq "$home2/.local/bin/claude" -or $p.Contains('/.local/share/claude/versions/'))) { 'native' }
     elseif ($Tool -eq 'codex' -and (($local -and $p.StartsWith("$local/programs/openai/codex/")) -or $p.Contains('/packages/standalone/'))) { 'standalone' }
+    elseif ($Tool -eq 'agy' -and (($local -and $p -eq "$local/agy/bin/agy.exe") -or $p -eq "$home2/.local/bin/agy")) { 'native' }
     elseif (($roam -and $p.StartsWith("$roam/npm/")) -or $p.Contains('/node_modules/')) { 'npm' }
     elseif ($p.Contains('/microsoft/winget/')) { 'winget' }
     elseif ($p.Contains('/caskroom/')) { 'brew' }
@@ -3370,7 +3594,7 @@ function Get-CcrToolInstall {
 function Get-CcrInstallPlan {
     param([Parameter(Mandatory)][object]$State)
     $t = $State.Tool
-    $dataDir = @(Get-CcrRoots -Tool $t | Where-Object Default)[0].Path
+    $dataDir = if ($t -eq 'agy') { Get-CcrAgyRoot } else { @(Get-CcrRoots -Tool $t | Where-Object Default)[0].Path }
     $plan = [pscustomobject]@{ Tool = $t; Verb = ''; Kind = 'none'; Text = ''; Script = ''; Argv = @(); DataDir = $dataDir; Note = '' }
     if (-not $State.Method -or ($t -eq 'codex' -and $State.Method -eq 'standalone')) {
         $url = $script:CcrInstallerUrl[$t][$(if ($IsWindows) { 'Windows' } else { 'Unix' })]
@@ -3387,35 +3611,46 @@ function Get-CcrInstallPlan {
         }
         $plan.Kind = 'installer'
         $plan.Verb = if ($State.Method) { 'update' } else { 'install' }
+        # agy's Windows script hands extra words to `agy install`, and
+        # --skip-aliases keeps it out of the PowerShell profile (it would
+        # purge old agy / antigravity aliases there); its Unix script takes
+        # no such option (it stops on any) and runs as published.
         $plan.Script = if ($IsWindows) {
-            if ($target) { "& ([scriptblock]::Create((irm $url))) $target" } else { "irm $url | iex" }
+            if ($target) { "& ([scriptblock]::Create((irm $url))) $target" }
+            elseif ($t -eq 'agy') { "& ([scriptblock]::Create((irm $url))) --skip-aliases" }
+            else { "irm $url | iex" }
         }
         elseif ($t -eq 'claude') { "curl -fsSL $url | bash$(if ($target) { " -s $target" })" }
+        elseif ($t -eq 'agy') { "curl -fsSL $url | bash" }
         else { "curl -fsSL $url | sh" }
         $plan.Text = $plan.Script
-        $plan.Note = if ($t -eq 'claude') {
-            "Claude's published installer: it checks the download against a signed manifest and puts claude on your PATH ($(if ($target) { 'stable' } else { 'latest' }) channel, as in settings.json)."
-        }
-        else {
-            "Codex's published installer: it checks the download against the release's SHA256 sums, keeps its package in the default account's data dir ($(Format-CcrCwd $dataDir 40)) and puts codex on your PATH$(if ($State.Method) { '; run again it updates in place' })."
+        $plan.Note = switch ($t) {
+            'claude' { "Claude's published installer: it checks the download against a signed manifest and puts claude on your PATH ($(if ($target) { 'stable' } else { 'latest' }) channel, as in settings.json)." }
+            'codex' { "Codex's published installer: it checks the download against the release's SHA256 sums, keeps its package in the default account's data dir ($(Format-CcrCwd $dataDir 40)) and puts codex on your PATH$(if ($State.Method) { '; run again it updates in place' })." }
+            'agy' { "Antigravity's published installer: it checks the download against the manifest's SHA-512 and puts agy on your PATH$(if ($IsWindows) { ', leaving your PowerShell profile alone (--skip-aliases)' } else { ' (it also removes old agy / antigravity aliases from your shell profile)' }). agy then updates itself in the background." }
         }
         return $plan
     }
     $plan.Verb = 'update'
     $plan.Kind = 'command'
     switch ($State.Method) {
-        'native' { $plan.Argv = @($State.Path, 'update'); $plan.Text = 'claude update'; $plan.Note = 'Claude updates itself in place, on the channel set in settings.json.' }
+        'native' {
+            $plan.Argv = @($State.Path, 'update'); $plan.Text = "$t update"
+            $plan.Note = if ($t -eq 'agy') { 'agy updates itself in the background, at most every 15 minutes; agy update fetches the newest one now.' } else { 'Claude updates itself in place, on the channel set in settings.json.' }
+        }
         'npm' {
-            $pkg = if ($t -eq 'claude') { '@anthropic-ai/claude-code' } else { '@openai/codex' }
-            $plan.Argv = @('npm', 'install', '-g', "$pkg@latest"); $plan.Text = $plan.Argv -join ' '
-            $plan.Note = "Installed with npm, so updated with npm (the vendor's documented command)."
+            $pkg = switch ($t) { 'claude' { '@anthropic-ai/claude-code' } 'codex' { '@openai/codex' } }
+            if ($pkg) {
+                $plan.Argv = @('npm', 'install', '-g', "$pkg@latest"); $plan.Text = $plan.Argv -join ' '
+                $plan.Note = "Installed with npm, so updated with npm (the vendor's documented command)."
+            }
         }
         'winget' {
             if ($t -eq 'claude') { $plan.Argv = @('winget', 'upgrade', 'Anthropic.ClaudeCode'); $plan.Text = $plan.Argv -join ' '; $plan.Note = 'Installed with WinGet, so updated with WinGet.' }
         }
         'brew' {
-            $cask = if ("$($State.Real)" -match '[\\/][Cc]askroom[\\/]([^\\/]+)[\\/]') { $Matches[1] } elseif ($t -eq 'claude') { 'claude-code' } else { 'codex' }
-            $plan.Argv = @('brew', 'upgrade', '--cask', $cask); $plan.Text = $plan.Argv -join ' '; $plan.Note = 'Installed with Homebrew, so updated with Homebrew.'
+            $cask = if ("$($State.Real)" -match '[\\/][Cc]askroom[\\/]([^\\/]+)[\\/]') { $Matches[1] } else { switch ($t) { 'claude' { 'claude-code' } 'codex' { 'codex' } } }
+            if ($cask) { $plan.Argv = @('brew', 'upgrade', '--cask', $cask); $plan.Text = $plan.Argv -join ' '; $plan.Note = 'Installed with Homebrew, so updated with Homebrew.' }
         }
     }
     if (-not $plan.Argv.Count) {
@@ -3431,6 +3666,7 @@ function Get-CcrInstallPlan {
 # this PC logs in (ccr.json is synced, the codex dirs are not). Returns ''
 # when the dir is there, else the error with the command that fixes it.
 function Get-CcrAccountMissing([string]$Tool, [object]$Root) {
+    if ($Tool -eq 'agy') { return '' }   # one account: agy asks for the sign-in itself at its first start
     if (-not $Root -or -not $Root.Path -or (Test-Path -LiteralPath $Root.Path -PathType Container)) { return '' }
     $fix = if ($Root.Default) { if ($Tool -eq 'claude') { 'claude auth login' } else { 'codex login' } }
     elseif ($Root.Local) { Get-CcrLocalFix $Tool $Root }
@@ -3469,7 +3705,7 @@ function Add-CcrUserPath([string]$Dir, [string]$KeyPath = 'Environment') {
 
 function Invoke-CcrInstall {
     [CmdletBinding(SupportsShouldProcess)]
-    param([Parameter(Mandatory)][ValidateSet('claude', 'codex')][string]$Tool)
+    param([Parameter(Mandatory)][ValidateSet('claude', 'codex', 'agy')][string]$Tool)
     Update-CcrSessionPath
     $before = Get-CcrToolInstall -Tool $Tool
     $plan = Get-CcrInstallPlan -State $before
@@ -3479,9 +3715,10 @@ function Invoke-CcrInstall {
     $was = if ($before.Method) { "$Tool $($before.Version) ($($before.Method))" } else { "$Tool (not installed)" }
     if (-not $PSCmdlet.ShouldProcess($was, $shown)) { return $true }
     Write-Host "ccr: $($plan.Verb) $Tool - running: $shown" -ForegroundColor Yellow
-    $var = if ($Tool -eq 'claude') { 'CLAUDE_CONFIG_DIR' } else { 'CODEX_HOME' }
-    $prev = [Environment]::GetEnvironmentVariable($var)
-    [Environment]::SetEnvironmentVariable($var, $plan.DataDir)
+    # agy has no variable for its data dir: nothing to set.
+    $var = switch ($Tool) { 'claude' { 'CLAUDE_CONFIG_DIR' } 'codex' { 'CODEX_HOME' } }
+    $prev = if ($var) { [Environment]::GetEnvironmentVariable($var) }
+    if ($var) { [Environment]::SetEnvironmentVariable($var, $plan.DataDir) }
     $code = 1
     # Windows installers see System32 first on their PATH, as in a stock
     # shell: codex's calls a bare `tar`, and the GNU tar of Git for Windows
@@ -3501,7 +3738,7 @@ function Invoke-CcrInstall {
         $code = $LASTEXITCODE
     }
     catch { Write-Warning "ccr: $($plan.Verb) $Tool failed: $_" }
-    finally { $env:Path = $prevPath; [Environment]::SetEnvironmentVariable($var, $prev) }
+    finally { $env:Path = $prevPath; if ($var) { [Environment]::SetEnvironmentVariable($var, $prev) } }
     $lb = Join-Path $HOME '.local\bin'
     if ($Tool -eq 'claude' -and (Test-Path -LiteralPath (Join-Path $lb 'claude.exe')) -and (Add-CcrUserPath $lb)) {
         Write-Host "ccr: $lb added to your PATH (claude's installer does not add it) - new windows find claude" -ForegroundColor Yellow
@@ -3522,9 +3759,9 @@ function Invoke-CcrInstall {
 # confirmation screen, or $null on Esc. Runs inside the alt buffer.
 function Show-CcrInstallPage {
     $dot = [char]0x00B7
-    Write-CcrScreen @("`e[1mInstall / update`e[22m", '', "  `e[2mlooking at claude and codex on this PC...`e[22m")
+    Write-CcrScreen @("`e[1mInstall / update`e[22m", '', "  `e[2mlooking at claude, codex and agy on this PC...`e[22m")
     Update-CcrSessionPath
-    $rows = @(foreach ($t in 'claude', 'codex') {
+    $rows = @(foreach ($t in $script:CcrToolNames) {
             $st = Get-CcrToolInstall -Tool $t
             [pscustomobject]@{ State = $st; Plan = (Get-CcrInstallPlan -State $st) }
         })
@@ -3535,7 +3772,7 @@ function Show-CcrInstallPage {
         $lines.Add("`e[2m$([char]0x2191)$([char]0x2193) move $dot Enter install / update $dot Esc back`e[22m")
         for ($i = 0; $i -lt $rows.Count; $i++) {
             $st = $rows[$i].State; $pl = $rows[$i].Plan
-            $tc = if ($st.Tool -eq 'claude') { "`e[38;5;208m" } else { "`e[36m" }
+            $tc = Get-CcrToolColor $st.Tool
             $stateTxt = if ($st.Method) { "$($st.Version)  $($st.Method)" } else { 'not installed' }
             $stateCol = if ($st.Method) { $stateTxt.PadRight(26) } else { "`e[33m$($stateTxt.PadRight(26))`e[39m" }
             $what = switch ($pl.Verb) { 'install' { 'Enter installs it' } 'update' { 'Enter updates it' } default { 'ccr leaves it alone' } }
@@ -4018,7 +4255,7 @@ function Write-CcrPanelStatus([string]$Text) {
 }
 
 function Write-CcrPanelMessage([object]$Agent, [string]$Title, [object]$Res) {
-    $tc = if ($Agent.Tool -eq 'claude') { "`e[38;5;208m" } else { "`e[36m" }
+    $tc = Get-CcrToolColor $Agent.Tool
     $star = if ($Agent.Master) { " $([char]0x2605)" } else { '' }
     $bar = [string][char]0x2500 * 2
     $head = "$tc$bar agent $($Agent.Index)$star $([char]0x00B7) $(Get-CcrPanelAgentLabel $Agent) $([char]0x00B7) $Title`e[39m"
@@ -4464,7 +4701,7 @@ function Watch-CcrPanelAgent {
                     $hdr = $e
                     $tool = "$($e.tool)"
                     $sid = "$($e.session)"
-                    $tc = if ($tool -eq 'claude') { "`e[38;5;208m" } else { "`e[36m" }
+                    $tc = Get-CcrToolColor $tool
                     try { $Host.UI.RawUI.WindowTitle = "MAP $($e.index)/$($e.n) $dot $($e.label)" } catch { }
                     [Console]::Write("$tc`e[1magent $($e.index)/$($e.n) $dot $($e.label) $dot $($e.role)`e[0m`n")
                     [Console]::Write("`e[2mfolder: $($e.folder)`nquestion: $($e.question)`e[22m`n")
@@ -4906,7 +5143,7 @@ function Invoke-CcrPanel {
         try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
         [Console]::Write("`e[?25l`n`e[1mccr MAP`e[22m$(if ($master) { ' with a master' }) $([char]0x00B7) $Folder`n")
         foreach ($a in $agents) {
-            $tc = if ($a.Tool -eq 'claude') { "`e[38;5;208m" } else { "`e[36m" }
+            $tc = Get-CcrToolColor $a.Tool
             $role = if ($a.Master) { "`e[33m$([char]0x2605) master, can change files`e[39m" } else { "`e[2mreviewer, no file changes`e[22m" }
             $acct = if ($a.EnvVar) { "  `e[35m$(Format-CcrAcctLabel $a.Root.Label $a.Root.Default)`e[39m" } else { '' }
             [Console]::Write("  ${tc}agent $($a.Index)`e[39m  $(Get-CcrPanelAgentLabel $a)$acct  $role`n")
@@ -5121,7 +5358,7 @@ function Show-CcrPanelPage {
         for ($i = 0; $i -lt $agents.Count; $i++) {
             $a = $agents[$i]
             $info = Get-PanelInfo $a
-            $tc = if ($a.Tool -eq 'claude') { "`e[38;5;208m" } else { "`e[36m" }
+            $tc = Get-CcrToolColor $a.Tool
             $role = if ($a.Master) { "`e[33m$([char]0x2605) master: can change files`e[39m" } else { "`e[2mreviewer: no file changes`e[22m" }
             $lines.Add('')
             if ($Continue) {
@@ -5363,20 +5600,32 @@ $script:CcrClaudeEfforts = @('low', 'medium', 'high', 'xhigh', 'max')
 # Codex levels for a model its cache does not describe.
 $script:CcrCodexEfforts = @('low', 'medium', 'high', 'xhigh')
 
+# agy's levels (agy --help: --effort low|medium|high|xhigh|max, "depending on
+# the model"); its model names carry a level too (gemini-4-hydrogen-high).
+$script:CcrAgyEfforts = @('low', 'medium', 'high', 'xhigh', 'max')
+
 # What a tool is set to use when no flag is passed, read from the data dirs
 # the conversations will run under: claude settings.json (model,
 # effortLevel; PerModel when modelSettings sets efforts per model), codex
 # config.toml (top-level model, model_reasoning_effort). A value is '*' when
 # those dirs disagree and '' when none sets it.
 function Get-CcrConfiguredModel {
-    param([Parameter(Mandatory)][ValidateSet('claude', 'codex')][string]$Tool, [string[]]$RootPaths = @())
+    param([Parameter(Mandatory)][ValidateSet('claude', 'codex', 'agy')][string]$Tool, [string[]]$RootPaths = @())
     $models = [System.Collections.Generic.List[string]]::new()
     $efforts = [System.Collections.Generic.List[string]]::new()
     $perModel = $false
     foreach ($p in @($RootPaths | Select-Object -Unique)) {
         $m = ''; $e = ''
         try {
-            if ($Tool -eq 'claude') {
+            if ($Tool -eq 'agy') {
+                # agy's settings.json (camelCase keys, like pickerGrouping)
+                $f = Join-Path $p 'settings.json'
+                if (Test-Path -LiteralPath $f) {
+                    $j = Get-Content -LiteralPath $f -Raw -ErrorAction Stop | ConvertFrom-Json
+                    $m = "$($j.model)"; $e = "$($j.effort)"
+                }
+            }
+            elseif ($Tool -eq 'claude') {
                 $f = Join-Path $p 'settings.json'
                 if (Test-Path -LiteralPath $f) {
                     $j = Get-Content -LiteralPath $f -Raw -ErrorAction Stop | ConvertFrom-Json
@@ -5413,7 +5662,7 @@ function Get-CcrConfiguredModel {
 # latest version, the extra options Claude Code caches in .claude.json
 # (additionalModelOptionsCache), and the model settings.json names.
 function Get-CcrModelChoices {
-    param([Parameter(Mandatory)][ValidateSet('claude', 'codex')][string]$Tool, [string[]]$RootPaths = @())
+    param([Parameter(Mandatory)][ValidateSet('claude', 'codex', 'agy')][string]$Tool, [string[]]$RootPaths = @())
     $out = [System.Collections.Generic.List[object]]::new()
     $seen = @{}
     $add = {
@@ -5424,6 +5673,12 @@ function Get-CcrModelChoices {
     }
     $paths = @($RootPaths | Select-Object -Unique)
     $cfg = Get-CcrConfiguredModel -Tool $Tool -RootPaths $paths
+    if ($Tool -eq 'agy') {
+        # What `agy models` lists for the signed-in account (no file keeps it).
+        foreach ($m in @(Get-CcrAgyModels)) { & $add $m.Value $m.Note $script:CcrAgyEfforts }
+        if ($cfg.Model -and $cfg.Model -ne '*') { & $add $cfg.Model 'the default in settings.json' $script:CcrAgyEfforts }
+        return $out
+    }
     if ($Tool -eq 'claude') {
         $aliases = @(
             @('fable', 'latest Fable'), @('opus', 'latest Opus'), @('opus[1m]', 'latest Opus, 1M context'),
@@ -5462,6 +5717,42 @@ function Get-CcrModelChoices {
     $out
 }
 
+# The models agy offers the signed-in account, as @{ Value; Note }, from
+# `agy models` (text only, no JSON; no file keeps the list): the first word
+# of a line that looks like a model id (gemini-4-hydrogen-high), the rest of
+# the line as its note. Asked once per ccr run, with stdin closed and at
+# most 10 s; nothing when agy is missing, signed out or slow.
+function Get-CcrAgyModels {
+    if ($null -ne $script:CcrAgyModelCache) { return $script:CcrAgyModelCache }
+    $list = [System.Collections.Generic.List[object]]::new()
+    $script:CcrAgyModelCache = $list
+    $cmd = @(Get-Command agy -CommandType Application -ErrorAction SilentlyContinue)[0]
+    if (-not $cmd) { return $list }
+    try {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new($cmd.Source)
+        $psi.ArgumentList.Add('models')
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.EnvironmentVariables['NO_COLOR'] = '1'
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $p.StandardInput.Close()
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $null = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(10000)) { try { $p.Kill($true) } catch { }; return $list }
+        foreach ($line in ($outTask.Result -split "`r?`n")) {
+            $l = ($line -replace "`e\[[0-9;?]*[A-Za-z]", '') -replace '^[\s\*\-•>❯▸]+', ''
+            if ($l -notmatch '^([a-z0-9][a-z0-9._]*-[a-z0-9._-]+)(?:\s+(.*))?$') { continue }
+            $v = $Matches[1]
+            $note = "$($Matches[2])".Trim()
+            if ($v -match $script:CcrOptValueRe -and -not @($list | Where-Object { $_.Value -eq $v }).Count) { $list.Add([pscustomobject]@{ Value = $v; Note = $note }) }
+        }
+    }
+    catch { Write-Verbose "ccr: agy models failed: $_" }
+    $list
+}
+
 # Effort levels for a model choice ('' = the configured model): the ones
 # that model supports when known, else the tool's whole list.
 function Get-CcrEffortChoices {
@@ -5470,19 +5761,20 @@ function Get-CcrEffortChoices {
     $hit = if ($m) { @($Choices | Where-Object { $_.Value -eq $m })[0] } else { $null }
     if ($hit -and @($hit.Efforts).Count) { return @($hit.Efforts) }
     if ($Tool -eq 'claude') { return $script:CcrClaudeEfforts }
+    if ($Tool -eq 'agy') { return $script:CcrAgyEfforts }
     $all = @($Choices | ForEach-Object { $_.Efforts } | Where-Object { $_ } | Select-Object -Unique)
     if ($all.Count) { $all } else { $script:CcrCodexEfforts }
 }
 
-# The flags that hand a model / effort to a resumed session: claude
+# The flags that hand a model / effort to a resumed session: claude and agy
 # --model / --effort, codex -m / -c model_reasoning_effort=.
 function Get-CcrOverrideArgs {
     param([string]$Tool, [string]$Model = '', [string]$Effort = '')
     if ($Model -and $Model -match $script:CcrOptValueRe) {
-        if ($Tool -eq 'claude') { '--model'; $Model } else { '-m'; $Model }
+        switch ($Tool) { 'codex' { '-m'; $Model } { $_ -in 'claude', 'agy' } { '--model'; $Model } }
     }
     if ($Effort -and $Effort -match $script:CcrOptValueRe) {
-        if ($Tool -eq 'claude') { '--effort'; $Effort } else { '-c'; "model_reasoning_effort=$Effort" }
+        switch ($Tool) { 'codex' { '-c'; "model_reasoning_effort=$Effort" } { $_ -in 'claude', 'agy' } { '--effort'; $Effort } }
     }
 }
 
@@ -5513,7 +5805,7 @@ function Get-CcrRunRootPath([object]$Session, [object[]]$Roots) {
         if ($r) { return $r.Path }
     }
     if ($Session.PSObject.Properties['RootPath'] -and $Session.RootPath) { return $Session.RootPath }
-    if ($Session.Tool -eq 'claude') { Get-CcrClaudeRoot } else { Get-CcrCodexRoot }
+    switch ($Session.Tool) { 'claude' { Get-CcrClaudeRoot } 'codex' { Get-CcrCodexRoot } 'agy' { Get-CcrAgyRoot } }
 }
 
 # The page behind Shift+Enter (and Ctrl+E) in the picker: a model and an
@@ -5534,10 +5826,11 @@ function Show-CcrLaunchOptions {
     param([Parameter(Mandatory)][object[]]$Sessions, [object[]]$ClaudeRoots = @(), [object[]]$CodexRoots = @())
     $dot = [char]0x00B7
     $sec = [ordered]@{}
-    foreach ($t in 'claude', 'codex') {
+    if (@($Sessions | Where-Object Tool -EQ 'agy').Count) { Write-CcrScreen @("`e[1mResume with a model / effort`e[22m", '', "  `e[2masking agy for its models...`e[22m") }
+    foreach ($t in $script:CcrToolNames) {
         $rows = @($Sessions | Where-Object { $_.Tool -eq $t -and -not $_.Local })
         if ($rows.Count -gt 0) {
-            $pool = if ($t -eq 'claude') { $ClaudeRoots } else { $CodexRoots }
+            $pool = switch ($t) { 'claude' { $ClaudeRoots } 'codex' { $CodexRoots } 'agy' { @(Get-CcrAgyRoots) } }
             $paths = @($rows | ForEach-Object { Get-CcrRunRootPath $_ $pool } | Select-Object -Unique)
             $sec[$t] = [pscustomobject]@{
                 Tool       = $t
@@ -5575,8 +5868,8 @@ function Show-CcrLaunchOptions {
         $lines.Add("`e[2m$([char]0x2191)$([char]0x2193) field $dot $([char]0x2190)$([char]0x2192) value $dot Del no override $dot Enter resume $dot Esc back`e[22m")
         foreach ($t in $sec.Keys) {
             $x = $sec[$t]
-            $tc = if ($x.Tool -eq 'claude') { "`e[38;5;208m" } else { "`e[36m" }
-            $src = if ($x.Local) { 'the model it last ran with' } elseif ($t -eq 'claude') { 'settings' } else { 'config.toml' }
+            $tc = Get-CcrToolColor $x.Tool
+            $src = if ($x.Local) { 'the model it last ran with' } else { switch ($x.Tool) { 'claude' { 'settings' } 'codex' { 'config.toml' } 'agy' { 'settings.json' } } }
             $lines.Add('')
             $lines.Add("  $tc$($x.Tool)`e[39m$(if ($x.Local) { " `e[35m$($x.Label)`e[39m `e[2m(local, Ollama on $($x.Place))`e[22m" })  `e[2m$($x.Count) conversation$(if ($x.Count -ne 1) { 's' })`e[22m")
             foreach ($kind in @(if ($x.Local) { 'model' } else { 'model', 'effort' })) {
@@ -5600,7 +5893,7 @@ function Show-CcrLaunchOptions {
         }
         $lines.Add('')
         foreach ($t in $sec.Keys) {
-            $base = if ($sec[$t].Tool -eq 'claude') { 'claude --resume <id>' } else { 'codex resume <id>' }
+            $base = switch ($sec[$t].Tool) { 'claude' { 'claude --resume <id>' } 'codex' { 'codex resume <id>' } 'agy' { 'agy --conversation <id>' } }
             $flags = if ($sec[$t].Local) { @(if ($sec[$t].Tool -eq 'claude') { '--model' } else { '-m' }; if ($sec[$t].Model) { $sec[$t].Model } else { '<the model it last ran with>' }) }
             else { @(Get-CcrOverrideArgs $t $sec[$t].Model $sec[$t].Effort) }
             $lines.Add("  `e[2m$base$(if ($flags.Count) { ' ' + (Join-CcrArgv $flags 'pwsh') })`e[22m")
@@ -5663,9 +5956,9 @@ function Get-CcrPickerGuide([int]$Width, [bool]$AcctMode, [bool]$LimitsOn) {
             @('type', "filter by tool, account, title and folder, every word separated by a space must match; the words run, bg, cleared, archived, elsewhere and @host list those rows"),
             @('Esc', 'clear the filter, then leave'))
         , @('New',
-            @('Ctrl+N', 'a new conversation: the folder, then claude, codex or MAP'),
+            @('Ctrl+N', 'a new conversation: the folder, then claude, codex, agy or MAP'),
             @('Ctrl+P', 'MAP: 2-4 agents discuss one question in a folder until they agree, each in a tab of its own'),
-            @('Ctrl+Y', 'a copy of the highlighted conversation under a name you type: it opens here and goes on on its own, the original stays as it is (it may be open right now)'))
+            @('Ctrl+Y', 'a copy of the highlighted conversation under a name you type: it opens here and goes on on its own, the original stays as it is (it may be open right now); agy copies only from inside, with /fork'))
         , @('Looking',
             @('Ctrl+K', 'token-usage column: the tokens of each session in the last hours, and its share'),
             @('Ctrl+J', 'the usage details of the highlighted row'),
@@ -5674,7 +5967,7 @@ function Get-CcrPickerGuide([int]$Width, [bool]$AcctMode, [bool]$LimitsOn) {
             @('Ctrl+A', 'accounts: add one, log in, copy settings, remove, turn multi-account mode off'),
             @('Ctrl+F', 'find the window of the running conversation of the highlighted row: it comes to the front with its tab selected, and its title blinks'),
             @('Ctrl+X', 'close the running conversation of the highlighted row (it is kept)'),
-            @('Ctrl+I  or  Ctrl+T', 'install or update Claude Code and Codex with their official installers'),
+            @('Ctrl+I  or  Ctrl+T', 'install or update Claude Code, Codex and the Antigravity CLI (agy) with their official installers'),
             @('Del  or  Ctrl+D', 'delete the marked conversations, or the highlighted one, for good, after a confirmation'),
             @('Ctrl+G  or  F1', 'this guide'))
         , @('Signs on a row',
@@ -6214,7 +6507,6 @@ function Select-CcrSession {
         $e = @($entries | Where-Object { $_.Tool -eq $tool -and $_.Label -eq $label })
         if ($e.Count) { "$($e[0].N)" } else { '?' }
     }
-    function Get-CcrToolColor([string]$tool) { if ($tool -eq 'claude') { "`e[38;5;208m" } else { "`e[36m" } }
     $filter = $InitialFilter
     $cursor = 0
     $top = 0
@@ -6305,7 +6597,7 @@ function Select-CcrSession {
                 $mark = if ($acct.ContainsKey($key) -and $acct[$key] -ne "$($s.Root)") { "$(Get-CcrToolColor $s.Tool)`e[1m$(Get-CcrAcctNumber $s.Tool $acct[$key])`e[22;39m" }
                 elseif ($acct.ContainsKey($key) -or $sel.Contains($key)) { "`e[32m$([char]0x25CF)`e[39m" }
                 else { ' ' }
-                $toolColor = if ($s.Tool -eq 'claude') { "`e[38;5;208m" } else { "`e[36m" }
+                $toolColor = Get-CcrToolColor $s.Tool
                 # Age column: red "run" = running here ("bg" = a claude
                 # background session), yellow "@host" = open on another PC.
                 $age = if ($s.Running) { "`e[31m" + $(if ($s.RunKind -eq 'bg') { 'bg' } else { 'run' }).PadLeft(6) + "`e[39m" }
@@ -6474,7 +6766,10 @@ function Select-CcrSession {
             # here, opened like Enter; from there it goes on on its own. The
             # original stays as it is and may be open right now: no question.
             if ($k.Key -eq [ConsoleKey]::Y -and $ctrl) {
-                if ($view.Count -gt 0) {
+                if ($view.Count -gt 0 -and $view[$cursor].Tool -eq 'agy') {
+                    Show-CcrNotice "ccr: agy makes a copy only from inside the conversation - /fork there" '33'
+                }
+                elseif ($view.Count -gt 0) {
                     $s = $view[$cursor]
                     $dflt = "$($s.Title) (copy)"
                     $name = Read-CcrInput -Prompt 'name of the copy> ' `
@@ -6560,7 +6855,8 @@ function Select-CcrSession {
                     if ($view.Count -gt 0 -and -not $ctrl) {
                         $row = $view[$cursor]
                         $key = "$($row.Tool)|$($row.SessionId)"
-                        if ($acctMode) {
+                        # agy has one account: Tab only marks its rows.
+                        if ($acctMode -and $row.Tool -in 'claude', 'codex') {
                             # none -> own account -> the others -> none, over the
                             # accounts that have a dir for this row's tool.
                             $own = "$($row.Root)"
@@ -7051,7 +7347,9 @@ function Resume-CcSessions {
         # Words after the command pre-seed the picker's filter: `ccr Kit`
         # opens filtered to "Kit" (Backspace/Esc clear it as usual).
         [Parameter(Position = 0, ValueFromRemainingArguments)][string[]]$Filter,
-        [ValidateSet('claude', 'codex', 'all')][string]$Tool = 'all',
+        # With the account commands, the tool they act on (agy has no
+        # accounts); for the list, the one tool to show.
+        [ValidateSet('claude', 'codex', 'agy', 'all')][string]$Tool = 'all',
         # How many recent sessions the picker gets; 0 = no limit, show all.
         [ValidateRange(0, [int]::MaxValue)][int]$Top = 200,
         # Jump straight to the new-conversation folder menu (same as Ctrl+N
@@ -7065,9 +7363,10 @@ function Resume-CcSessions {
         # -Channel stable the stable one.
         [ValidateSet('stable', 'test')][string]$Channel = '',
         [switch]$Update,
-        # Install or update claude / codex with the vendors' published
-        # installers (the same as Ctrl+I in the picker); all = both.
-        [ValidateSet('claude', 'codex', 'all')][string]$Install = '',
+        # Install or update claude / codex / agy with the vendors' published
+        # installers (the same as Ctrl+I in the picker); all = claude and
+        # codex - agy only when named.
+        [ValidateSet('claude', 'codex', 'agy', 'all')][string]$Install = '',
         # A panel: several fresh agents discuss one question until they agree
         # (Ctrl+P in the picker); the words after it prefill the question.
         [Alias('MAP')][switch]$Panel,
@@ -7113,6 +7412,7 @@ function Resume-CcSessions {
     # once, so the empty cache set there would otherwise last as long as the
     # tab (up to v0.93: models added since missing, an old "cloud off" trusted).
     $script:CcrOllamaStates = @{}
+    $script:CcrAgyModelCache = $null   # `agy models`, the same way (Get-CcrAgyModels)
     # --- GNU spellings (ccr --update, --root work, --dry-run ...) ------------
     # The ones ccr.py uses on macOS; PowerShell would take them as filter
     # words, so translate them and run again. One or two dashes and any
@@ -7220,6 +7520,7 @@ function Resume-CcSessions {
         # --- installing the tools (-Install; Ctrl+I in the picker) ---------------
         if ($Install) {
             $ok = $true
+            # all = claude and codex; agy, which not everyone uses, only when named
             foreach ($t in @(if ($Install -eq 'all') { 'claude', 'codex' } else { $Install })) {
                 if (-not (Invoke-CcrInstall -Tool $t -WhatIf:$WhatIfPreference)) { $ok = $false }
             }
@@ -7229,6 +7530,10 @@ function Resume-CcSessions {
 
         # --- account management (multi-account) --------------------------------
         if ($Accounts) { Show-CcrAccounts; return }
+        if (($AddAccount -or $RemoveAccount) -and $Tool -eq 'agy') {
+            Write-Error 'ccr: agy keeps one account per user (its sign-in is in the system keychain) - there is no agy account to add or remove; /logout inside agy switches it.'
+            return
+        }
         if ($AddAccount -or $RemoveAccount -or $DisableAccounts) {
             if ($WhatIfPreference) {
                 # The login flows are external processes, so -WhatIf must stop
@@ -7287,19 +7592,27 @@ function Resume-CcSessions {
         if ($Tool -in 'codex', 'all') {
             foreach ($r in $codexRoots) { $f = Get-CcrCodexFiles $r; $work.Add([pscustomobject]@{ Tool = 'codex'; Root = $r; Files = $f; Count = $f.Count }) }
         }
+        # agy: one index for all its conversations; no account to narrow to,
+        # so -Root leaves it out.
+        if ($Tool -in 'agy', 'all' -and -not $Root) {
+            $work.Add([pscustomobject]@{ Tool = 'agy'; Root = (Get-CcrAgyRoots); Files = $null; Count = 1 })
+        }
         if ($load) { $load.Total = [long](($work | Measure-Object -Property Count -Sum).Sum) }
         $sessions = [System.Collections.Generic.List[object]]::new()
         $codexRunning = $null
         foreach ($w in $work) {
             $before = if ($load) { $load.Done } else { 0 }
             if ($load) { $load.Label = "$($w.Tool) $([char]0x00B7) $(if ($w.Root.Label) { $w.Root.Label } else { 'default' })" }
-            $got = if ($w.Tool -eq 'claude') { Get-CcrClaudeSession -Root $w.Root -Files $w.Files }
-            else {
-                $run = if (-not $w.Count) { @{} } else {
-                    if ($null -eq $codexRunning) { $codexRunning = Get-CcrCodexRunningMap }
-                    $codexRunning
+            $got = switch ($w.Tool) {
+                'claude' { Get-CcrClaudeSession -Root $w.Root -Files $w.Files }
+                'codex' {
+                    $run = if (-not $w.Count) { @{} } else {
+                        if ($null -eq $codexRunning) { $codexRunning = Get-CcrCodexRunningMap }
+                        $codexRunning
+                    }
+                    Get-CcrCodexSession -Root $w.Root -Files $w.Files -Running $run
                 }
-                Get-CcrCodexSession -Root $w.Root -Files $w.Files -Running $run
+                'agy' { Get-CcrAgySession }
             }
             foreach ($s in $got) { $sessions.Add($s) }
             if ($load) { $load.Done = $before + $w.Count }
@@ -7372,7 +7685,11 @@ function Resume-CcSessions {
     # this shell that is a scoped env change around the call; in new tabs it
     # is prefixed to the command. Single-account tools get no override.
     function Get-CcrRootVar([string]$ToolName) {
-        if ($ToolName -eq 'codex') { if ($multiCodex) { 'CODEX_HOME' } } elseif ($multiClaude) { 'CLAUDE_CONFIG_DIR' }
+        # agy: one dir and no variable for it, so never an override.
+        switch ($ToolName) {
+            'claude' { if ($multiClaude) { 'CLAUDE_CONFIG_DIR' } }
+            'codex' { if ($multiCodex) { 'CODEX_HOME' } }
+        }
     }
     # $Extra: more variables for that start (a local account's model tiers).
     function Get-CcrLaunchVars([string]$ToolName, [string]$RootPath, [System.Collections.IDictionary]$Extra) {
@@ -7412,10 +7729,11 @@ function Resume-CcSessions {
                 -ClaudeRoots $allClaudeRoots -CodexRoots $allCodexRoots -MultiClaude:$multiClaude -MultiCodex:$multiCodex -WhatIf:$WhatIfPreference
             return
         }
-        $newTool = if ($single.NewSessionTool -eq 'codex') { 'codex' } else { 'claude' }
+        $newTool = "$($single.NewSessionTool)"
+        if ($newTool -notin $script:CcrToolNames) { Write-Warning "ccr: unknown tool '$newTool'"; return }
         $newName = if ($single.PSObject.Properties['NewSessionName']) { "$($single.NewSessionName)".Trim() } else { '' }
         $newRoot = $null
-        $toolRoots = if ($newTool -eq 'codex') { $codexRoots } else { $claudeRoots }
+        $toolRoots = switch ($newTool) { 'claude' { $claudeRoots } 'codex' { $codexRoots } 'agy' { @(Get-CcrAgyRoots) } }
         if (Get-CcrRootVar $newTool) {
             $lbl = "$($single.NewSessionRoot)"
             $newRoot = @($toolRoots | Where-Object { $_.Label -eq $lbl } | Select-Object -First 1)[0]
@@ -7481,34 +7799,42 @@ function Resume-CcSessions {
             Write-Warning "ccr: skipping '$($s.Tool) $([char]0x00B7) $($s.Title)' - $($s.Tool) is not installed on this PC (ccr -Install $($s.Tool), or Ctrl+I in the picker)"
             continue
         }
-        if ($s.SessionId -notmatch '^[0-9a-fA-F-]{36}$') {
+        if ($s.SessionId -notmatch $(if ($s.Tool -eq 'agy') { $script:CcrAgyIdRe } else { '^[0-9a-fA-F-]{36}$' })) {
             Write-Warning "ccr: skipping '$($s.Title)' - unexpected session id '$($s.SessionId)'"
             continue
         }
         $cwd = $s.Cwd
         if (-not $cwd -or -not (Test-Path -LiteralPath $cwd -PathType Container)) {
-            if ($s.Tool -eq 'claude') {
-                Write-Warning "ccr: skipping 'claude $([char]0x00B7) $($s.Title)' - recorded folder no longer exists: $cwd"
+            # claude and agy resume from the folder the conversation belongs
+            # to (agy lists and resumes by folder); codex resumes anywhere.
+            if ($s.Tool -ne 'codex') {
+                Write-Warning "ccr: skipping '$($s.Tool) $([char]0x00B7) $($s.Title)' - recorded folder no longer exists: $cwd"
                 continue
             }
             Write-Warning "ccr: 'codex $([char]0x00B7) $($s.Title)' - recorded folder missing ($cwd), starting in $HOME"
             $cwd = $HOME
         }
-        # Model / effort flags only when the Shift+Enter page chose them;
-        # otherwise the tool's own settings apply.
-        $argv = @(if ($s.Tool -eq 'claude') { 'claude', '--resume', $s.SessionId } else { 'codex', 'resume', $s.SessionId })
         # Ctrl+Y, a copy: claude copies the transcript itself and takes the
         # name at the start; codex's copy is made right before the start
         # (New-CcrCodexFork, below), and <copy> stands for its id until then.
+        # agy forks only from inside a session (/fork).
         $forkName = if ($s.PSObject.Properties['ForkName']) { "$($s.ForkName)" } else { '' }
-        if ($forkName) {
-            $argv = @(if ($s.Tool -eq 'claude') { 'claude', '--resume', $s.SessionId, '--fork-session', '--name', $forkName } else { 'codex', 'resume', '<copy>' })
+        if ($forkName -and $s.Tool -eq 'agy') {
+            Write-Warning "ccr: '$($s.Title)' - agy makes a copy only from inside the conversation (/fork); skipped"
+            continue
         }
+        # Model / effort flags only when the Shift+Enter page chose them;
+        # otherwise the tool's own settings apply.
+        $argv = @(switch ($s.Tool) {
+                'claude' { if ($forkName) { 'claude', '--resume', $s.SessionId, '--fork-session', '--name', $forkName } else { 'claude', '--resume', $s.SessionId } }
+                'codex' { if ($forkName) { 'codex', 'resume', '<copy>' } else { 'codex', 'resume', $s.SessionId } }
+                'agy' { 'agy', '--conversation', $s.SessionId }
+            })
         $lm = if ($s.PSObject.Properties['LaunchModel']) { "$($s.LaunchModel)" } else { '' }
         $le = if ($s.PSObject.Properties['LaunchEffort']) { "$($s.LaunchEffort)" } else { '' }
         $vars = $null
         $isLocal = [bool]($s.PSObject.Properties['Local'] -and $s.Local)
-        $pool = if ($s.Tool -eq 'codex') { $allCodexRoots } else { $allClaudeRoots }
+        $pool = switch ($s.Tool) { 'claude' { $allClaudeRoots } 'codex' { $allCodexRoots } 'agy' { @(Get-CcrAgyRoots) } }
         $rootPath = if ($s.PSObject.Properties['RootPath']) { $s.RootPath } else { $null }
         # Account mode: a TargetRoot label different from the row's own account
         # means "move this conversation there, then open it there" - between
