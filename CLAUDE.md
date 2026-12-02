@@ -1,5 +1,29 @@
 # ccr — project conventions
 
+## A third tool: agy, the Antigravity CLI (v0.103, in progress)
+
+Google's Antigravity CLI (`agy`) is the third tool, next to Claude Code and
+Codex. The plan, the facts gathered about agy (data dir, index schema,
+print-mode events, installers) and what is done or still open are in
+[docs/agy.md](docs/agy.md): read it before touching agy code.
+
+- **No two-way branch on a tool name.** `$script:CcrToolNames` / `TOOL_NAMES`
+  list the tools; a branch names every tool it handles (`switch`, a dict, or
+  `-in 'claude', 'codex'`), never `if claude ... else` meaning codex - that
+  `else` would take agy too. Colors come from `Get-CcrToolColor` /
+  `TOOL_COLOR`.
+- **agy has one account per OS user** (its sign-in is in the OS keychain, and
+  nothing moves its data dir), so accounts, `Tab` between accounts, local
+  accounts, `@host`, `(cleared)` and `(archived)` are **not applicable** to
+  agy; say so where a feature is added for the other two.
+- **agy's data is SQLite** (one database per conversation plus an index):
+  ccr reads a copy (db + wal + shm), never the live files, and changes them
+  only through agy's own commands (`agy conversations clean`). They never go
+  into OneDrive: SQLite and file sync do not mix (docs/agy.md, "Other PCs").
+- The parity rules below hold for agy too: a feature for claude and codex is
+  done for agy in the same change, or recorded as not applicable in
+  docs/agy.md's design table.
+
 ## Claude ↔ Codex parity (hard rule)
 
 ccr treats Claude Code and Codex CLI as peers. **Every concept implemented for

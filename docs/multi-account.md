@@ -294,6 +294,13 @@ is unverified. The per-dir design keeps ccr out of the auth business entirely.
 
 Every account feature exists for both tools. Where a concept has no counterpart, this table says so.
 
+**agy (the Antigravity CLI, v0.103)** has no accounts: one signed-in account per OS user, kept in
+the OS keychain, and no variable that moves its data dir (`~/.gemini/antigravity-cli`). So every
+row below about accounts (data dir per account, login inside the dir, identity, settings copied,
+moving a conversation, per-launch account selection, local accounts, `@host`, `bg`) is **not
+applicable** to agy; `ccr -AddAccount x -Tool agy` says so. Its own rows - list, delete, install,
+model / effort, copy, MAP - are in [agy.md](agy.md)'s design table.
+
 | Concept                                   | Claude Code                                              | Codex CLI                                                        |
 |-------------------------------------------|----------------------------------------------------------|------------------------------------------------------------------|
 | Data dir per account                      | `CLAUDE_CONFIG_DIR`, created next to the default dir     | `CODEX_HOME`, created next to the default dir                    |

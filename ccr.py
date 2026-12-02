@@ -39,7 +39,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.102"
+VERSION = "0.103"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -58,7 +58,13 @@ CONFIG_PATH = Path(os.environ.get("CCR_CONFIG")
 ORANGE, CYAN, RED, YELLOW, DIM, RESET = "\033[38;5;208m", "\033[36m", "\033[31m", "\033[33m", "\033[2m", "\033[0m"
 GREEN, BOLD, MAGENTA = "\033[32m", "\033[1m", "\033[35m"
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
-TOOL_COLOR = {"claude": ORANGE, "codex": CYAN}
+# agy (the Antigravity CLI, v0.103) in a blue of its own
+BLUE = "\033[38;5;33m"
+TOOL_COLOR = {"claude": ORANGE, "codex": CYAN, "agy": BLUE}
+# The tools ccr knows, in the order of every list, table and page (v0.103).
+# A branch on a tool name names every tool it handles: an `else` never means
+# "the other one", so a third tool cannot slip into a claude or codex path.
+TOOL_NAMES = ("claude", "codex", "agy")
 # The env var that selects a tool's data dir for one process.
 ROOT_VAR = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
 # Multi-account mode starts by giving the dirs the tools use today a label,
@@ -131,7 +137,11 @@ def codex_root() -> Path:
 
 
 def tool_default_root(tool: str) -> str:
-    return str(claude_root() if tool == "claude" else codex_root())
+    if tool == "claude":
+        return str(claude_root())
+    if tool == "codex":
+        return str(codex_root())
+    return str(HOME / ".gemini" / "antigravity-cli")   # agy (agy_root, with the other agy helpers)
 
 
 def read_window(path: Path, nbytes: int, tail: bool = False) -> str:
@@ -592,9 +602,11 @@ def default_root(tool: str) -> Root:
 
 
 def tool_env(tool: str, path: str) -> dict:
-    """A copy of the environment with the tool's data dir selected."""
+    """A copy of the environment with the tool's data dir selected (agy: no
+    variable selects it, so the environment as it is)."""
     env = dict(os.environ)
-    env[ROOT_VAR[tool]] = path
+    if ROOT_VAR.get(tool):
+        env[ROOT_VAR[tool]] = path
     return env
 
 
@@ -1057,7 +1069,10 @@ def local_env(tool: str, model: str) -> dict:
 
 def session_model(s) -> str:
     """The model a conversation last ran with, from its transcript's tail:
-    the last assistant message (claude) or turn context (codex). ''."""
+    the last assistant message (claude) or turn context (codex). ''.
+    Local accounts only: never agy."""
+    if s.tool not in ("claude", "codex"):
+        return ""
     best, best_ts = "", ""
     for f in dict.fromkeys([s.source] + list(s.parts or [])):
         if not f:
@@ -1618,7 +1633,10 @@ def move_session_to_root(s: Session, target: Root) -> str:
     dir. Transcripts are not account-bound and both tools resume a moved
     file (a codex home indexes it on first resume). Returns the new path.
     Local accounts (Ollama only) give and take conversations among
-    themselves only, never to or from an account that talks to a cloud."""
+    themselves only, never to or from an account that talks to a cloud.
+    agy has one account per OS user: nowhere to move to."""
+    if s.tool not in ("claude", "codex"):
+        raise RuntimeError(f"ccr: {s.tool} conversations do not move between accounts")
     if bool(s.local) != bool(getattr(target, "local", False)):
         raise RuntimeError(f"ccr: conversations never move between a local account (Ollama) and one that talks "
                            f"to a cloud ('{s.root}' -> '{target.label}')")
@@ -2196,6 +2214,175 @@ def codex_sessions(root: Root = None, files: tuple = None, running: dict = None)
 
 
 # ----------------------------------------------------------------------------
+# agy - Antigravity CLI (v0.103)
+# ----------------------------------------------------------------------------
+# A conversation id agy could have written; anything else is never put on a
+# command line.
+AGY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$")
+# agy's effort levels (agy --help: --effort low|medium|high|xhigh|max,
+# "depending on the model"); its model names carry a level too.
+AGY_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+
+
+def agy_root() -> Path:
+    """Antigravity CLI's data dir: settings.json, conversations/ (one SQLite
+    database per conversation) and its caches. agy has no variable that moves
+    it, and keeps one signed-in account per OS user (in the keychain)."""
+    return HOME / ".gemini" / "antigravity-cli"
+
+
+def agy_roots() -> list:
+    """One unlabeled root, the way claude and codex look without ccr.json;
+    never taken from ccr.json, since a second dir would not get a second
+    account."""
+    return [Root("", str(agy_root()), True)]
+
+
+def sqlite_snapshot(path, queries) -> list:
+    """The rows of a few queries on a live SQLite database, read from a copy:
+    the database and its -wal / -shm go to a temp dir first (as codex's
+    catalog does above), so ccr never opens the tool's own files. One list of
+    rows per query, a row being its columns as text (None for NULL); None in
+    place of a query that fails (a table missing in that version). Raises
+    when the copy cannot be made or opened."""
+    out = []
+    with tempfile.TemporaryDirectory(prefix="ccr-") as td:
+        tmp = Path(td) / Path(path).name
+        shutil.copy2(path, tmp)
+        for ext in ("-wal", "-shm"):
+            side = Path(str(path) + ext)
+            if side.exists():
+                shutil.copy2(side, Path(str(tmp) + ext))
+        con = sqlite3.connect(str(tmp))
+        try:
+            for sql in queries:
+                try:
+                    out.append([tuple(None if v is None else str(v) for v in r) for r in con.execute(sql)])
+                except sqlite3.Error:
+                    out.append(None)
+        finally:
+            con.close()
+    return out
+
+
+def agy_time(raw):
+    """A time from agy's index -> UTC: Unix time in seconds, milliseconds,
+    microseconds or nanoseconds (told apart by size), or an ISO string; None
+    when it is missing, zero or unreadable."""
+    try:
+        n = float(raw)
+    except (TypeError, ValueError):
+        return parse_ts(str(raw)) if raw else None
+    if not n > 0:
+        return None
+    ms = n / 1e6 if n > 1e17 else n / 1e3 if n > 1e14 else n if n > 1e11 else n * 1e3
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def agy_workspace(raw) -> str:
+    """The folder of an agy conversation, from its index: a path, or a file://
+    URI as tools built on VS Code write them (file:///c%3A/Users/...), or a
+    JSON list of either (the first counts). '' when there is none."""
+    w = (raw or "").strip()
+    if w.startswith("["):
+        try:
+            lst = json.loads(w)
+            w = str(lst[0]).strip() if lst else ""
+        except (ValueError, TypeError, KeyError):
+            pass
+    if not w:
+        return ""
+    m = re.match(r"file://(.*)$", w, re.S)
+    if m:
+        rest = urllib.parse.unquote(m.group(1))
+        w = rest if rest.startswith("/") else "//" + rest    # file://server/share: a UNC path
+        if re.match(r"/[A-Za-z]:", w):
+            w = w[1:]
+        if os.name == "nt":
+            w = w.replace("/", "\\")
+    if os.name == "nt" and re.match(r"[a-z]:", w):
+        w = w[0].upper() + w[1:]
+    return w
+
+
+def agy_running() -> dict:
+    """conversation id -> live agy pid, from the command lines, as for codex:
+    a conversation opened with --conversation / --resume / -r <id> carries
+    its id there; one started fresh cannot be mapped."""
+    m = {}
+    if os.name == "nt" or not shutil.which("ps"):
+        return m
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return m
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2 or os.path.basename(parts[1].split(None, 1)[0]) != "agy":
+            continue
+        mm = re.search(r'(?:^|\s)(?:--conversation|--resume|-r)(?:\s+|=)"?([A-Za-z0-9][A-Za-z0-9_-]{7,63})', parts[1])
+        if mm:
+            m[mm.group(1)] = int(parts[0])
+    return m
+
+
+def agy_sessions(running: dict = None) -> list:
+    """agy's conversations, one row each, with the fields of claude's and
+    codex's. agy keeps one SQLite database per conversation
+    (conversations/<id>.db) and an index of them all,
+    conversation_summaries.db. Its search table conversations_fts has a
+    header row per conversation (chunk_index -1: title, workspace, last
+    change, archived) - what agy's own /resume list reads, in agy 1.5.22 -
+    and conversation_parents ties a subagent's conversation to its parent.
+    Subagents and archived conversations are left out; one without a title
+    (print mode makes none) is named by its first prompt."""
+    root = agy_root()
+    index = root / "conversation_summaries.db"
+    if not index.is_file():
+        return []
+    try:
+        heads, parents, firsts = sqlite_snapshot(index, [
+            "SELECT conversation_id, title, workspace, last_modified_time, archived FROM conversations_fts WHERE chunk_index = -1",
+            "SELECT conversation_id FROM conversation_parents",
+            "SELECT conversation_id, substr(user_body, 1, 400) FROM conversations_fts WHERE chunk_index = 0"])
+    except Exception as e:
+        if os.environ.get("CCR_DEBUG"):
+            print(f"ccr: agy's index is unreadable: {e}", file=sys.stderr)
+        return []
+    if heads is None:
+        if os.environ.get("CCR_DEBUG"):
+            print("ccr: agy's index has no conversations_fts table - a newer agy? (docs/agy.md)", file=sys.stderr)
+        return []
+    children = {r[0] for r in parents or [] if r[0]}
+    first = {}
+    for cid, body in firsts or []:
+        if body:
+            first[cid] = next((ln for ln in body.split("\n") if ln.strip()), "")
+    running = agy_running() if running is None else running
+    out = []
+    for cid, title, ws, t, arch in heads:
+        cid = cid or ""
+        if not AGY_ID_RE.match(cid) or cid in children or (arch or "") == "1":
+            continue
+        db = root / "conversations" / (cid + ".db")
+        title = clean_title(title) or clean_title(first.get(cid)) or "(session)"
+        last = agy_time(t)
+        if not last:
+            try:
+                last = mtime_utc(db)
+            except OSError:
+                last = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        out.append(Session(tool="agy", id=cid, title=title, cwd=agy_workspace(ws) or str(HOME), last=last,
+                           running=cid in running, pid=running.get(cid), source=str(db),
+                           parts=[str(db), str(db) + "-wal", str(db) + "-shm"],
+                           root="", root_path=str(root), local=False, archived=False))
+    return out
+
+
+# ----------------------------------------------------------------------------
 # fzf picker
 # ----------------------------------------------------------------------------
 FZF_VER = None
@@ -2423,9 +2610,11 @@ class Ctx:
     under its own account's dir)."""
 
     def __init__(self, root_filter: str = ""):
+        self.root_filter = root_filter
         self.all_claude = get_roots("claude")
         self.all_codex = get_roots("codex")
-        self.multi = {"claude": len(self.all_claude) > 1, "codex": len(self.all_codex) > 1}
+        # agy: one account per OS user, never several
+        self.multi = {"claude": len(self.all_claude) > 1, "codex": len(self.all_codex) > 1, "agy": False}
         self.claude, self.codex = self.all_claude, self.all_codex
         if root_filter:
             known = []
@@ -2441,7 +2630,7 @@ class Ctx:
         # Account mode = multi-account is on (several dirs listed for a tool).
         self.multi_root = len(self.claude) > 1 or len(self.codex) > 1
         self.def_label = {"claude": next((r.label for r in self.claude if r.default), ""),
-                          "codex": next((r.label for r in self.codex if r.default), "")}
+                          "codex": next((r.label for r in self.codex if r.default), ""), "agy": ""}
         # Legend entries: one per tool and account - claude first, then
         # codex, in config order - numbered straight through, so a row only
         # ever targets its own tool's numbers.
@@ -2453,13 +2642,16 @@ class Ctx:
         self.quick = {}   # "tool|label" -> email from the dir's own files
 
     def roots(self, tool: str, all_: bool = False) -> list:
+        if tool == "agy":
+            return agy_roots()
         if tool == "codex":
             return self.all_codex if all_ else self.codex
         return self.all_claude if all_ else self.claude
 
     def root_var(self, tool: str):
-        """The env var to set for a launch, or None when the tool has one dir."""
-        return ROOT_VAR[tool] if self.multi[tool] else None
+        """The env var to set for a launch, or None when the tool has one dir
+        (agy always: no variable moves its dir)."""
+        return ROOT_VAR[tool] if self.multi.get(tool) else None
 
 
 # ----------------------------------------------------------------------------
@@ -2935,10 +3127,11 @@ def picker_guide(ctx, lim=None, width: int = 0) -> list:
             ("Esc", "clear the filter, then leave" if fzf_version() >= (0, 45) else "leave"),
         ]),
         ("New", [
-            ("Ctrl-N", "a new conversation: the folder, then claude, codex (or the codex app) or MAP"),
+            ("Ctrl-N", "a new conversation: the folder, then claude, codex (or the codex app), agy or MAP"),
             ("Ctrl-P", "MAP: 2-4 agents discuss one question in a folder until they agree, each in a tab of its own"),
             ("Ctrl-Y", "a copy of the highlighted conversation under a name you type: it opens here and goes on on its "
-                       "own, the original stays as it is (it may be open right now)"),
+                       "own, the original stays as it is (it may be open right now); agy copies only from inside, "
+                       "with /fork"),
         ]),
         ("Looking", [
             ("Ctrl-K", "token-usage column: the tokens of each session in the last hours, and its share"),
@@ -2953,7 +3146,8 @@ def picker_guide(ctx, lim=None, width: int = 0) -> list:
             ("Ctrl-F", "find the window of the running conversation of the highlighted row: it comes to the front "
                        "with its tab selected, and it blinks (iTerm2, Terminal.app, tmux)"),
             ("Ctrl-X", "close the running conversation of the highlighted row (it is kept)"),
-            ("Ctrl-T", "install or update Claude Code and Codex with their official installers"),
+            ("Ctrl-T", "install or update Claude Code, Codex and the Antigravity CLI (agy) with their official "
+                       "installers"),
             ("Del  or  Ctrl-D", "delete the marked conversations, or the highlighted one, for good, after a "
                                 "confirmation (on a Mac keyboard Del is fn+⌫)"),
             ("Ctrl-G  or  F1", "this guide (F1 is fn+F1 on a Mac keyboard)"),
@@ -3013,9 +3207,11 @@ def choose_tool(title: str, claude_note: str, codex_note: str, extra: list = Non
     rows = [f"claude\t{ORANGE}claude{RESET}{' ' * 5}{DIM}{claude_note}{RESET}\tclaude",
             f"codex\t{CYAN}codex{RESET}{' ' * 6}{DIM}{codex_note}{RESET}\tcodex"]
     rows += extra or []
-    # c / x / p jump straight to claude / codex / MAP, as in the PowerShell
-    # picker (the list is too short to need typing into its filter).
+    # c / x / a / p jump straight to claude / codex / agy / MAP, as in the
+    # PowerShell picker (the list is too short to need typing into its filter).
     keys = {"c": "claude", "x": "codex"}
+    if any(r.startswith("agy\t") for r in rows):
+        keys["a"] = "agy"
     if any(r.startswith("panel\t") for r in rows):
         keys["p"] = "panel"
     res = run_fzf(rows, hint(("Enter", "choose"), (" ".join(keys), "jump"), ("Esc", "back"), tail=title),
@@ -3350,7 +3546,10 @@ def session_usage(s: Session, since: datetime):
     """Usage of one session since `since`, or None when it had no turn in the
     window. Only files written inside the window are read (claude: the
     transcript and the subagent transcripts in its sidecar dir; codex: every
-    page of the thread)."""
+    page of the thread). agy's per-step usage sits in its SQLite files: not
+    read yet (docs/agy.md)."""
+    if s.tool not in ("claude", "codex"):
+        return None
     files = [Path(p) for p in s.parts if Path(p).exists()]
     if s.tool == "claude" and s.source:
         side = Path(s.source).parent / s.id
@@ -3398,6 +3597,10 @@ def usage_page(s: Session, u, hours: int, since: datetime, all_: list = None):
     print(f"\n{BOLD}Token usage{RESET}  {s.tool} · {s.title}")
     print(f"{DIM}last {hours} h (since {since.astimezone():%Y-%m-%d %H:%M}){RESET}")
     print(f"  folder:  {fmt_cwd(s.cwd, 70)}" + (f"   account: {s.root}" if s.root else ""))
+    if s.tool not in ("claude", "codex"):
+        print(f"\n  {DIM}{s.tool}: token usage is not read yet (it sits in the conversation's database); "
+              f"/usage inside it shows the account's quota{RESET}")
+        return
     if not u:
         print(f"\n  {DIM}no turn in this window{RESET}")
         return
@@ -3442,7 +3645,7 @@ def usage_split(s: Session, all_: list):
           f" · {fmt_tokens(total)} tokens{RESET}")
     for x, ux in rows:
         me = x.tool == s.tool and x.id == s.id
-        tc = ORANGE if x.tool == "claude" else CYAN
+        tc = TOOL_COLOR.get(x.tool, "")
         acct = f" {MAGENTA}{x.root}{RESET}" if x.root else ""
         print(f"  {GREEN + '>' + RESET if me else ' '} {fmt_share(ux.total, total)[1:-1]:>4}  {YELLOW}{fmt_tokens(ux.total):>6}{RESET}  "
               f"{tc}{x.tool:<6}{RESET}{acct}  {x.title}")
@@ -3702,6 +3905,19 @@ def remove_session_data(s: Session) -> bool:
         for p in pages:
             p.unlink()
         return bool(pages)
+    if s.tool == "agy":
+        # agy's own command: it removes the conversation's database together
+        # with its subagents and backups. Never the files by hand - agy's
+        # background queries recreated a deleted .db as an empty one (its
+        # changelog), and the command knows where everything sits.
+        try:
+            exe = tool_path("agy") or "agy"
+            return subprocess.run([exe, "conversations", "clean", s.id, "--yes"], capture_output=True,
+                                  stdin=subprocess.DEVNULL).returncode == 0
+        except Exception:
+            return False
+    if s.tool != "claude":
+        return False
     p = Path(s.source)
     if not p.exists():
         return False
@@ -3757,7 +3973,7 @@ def confirm_delete_many(victims: list, kept: list) -> bool:
     if kept:
         why = ", ".join(f"'{s.title}' ({'on ' + s.running_on if s.running_on else 'running'})" for s in kept)
         print(f"\n  {YELLOW}kept, still open: {why} - close them first{RESET}")
-    print(f"\n  {DIM}removed from disk, no undo (codex: via 'codex delete'){RESET}")
+    print(f"\n  {DIM}removed from disk, no undo (codex: via 'codex delete', agy: via 'agy conversations clean'){RESET}")
     if any(s.tool == "codex" and s.origin == "app" for s in victims) and not shutil.which("codex"):
         print(f"  {YELLOW}the Codex app keeps its own copy: without the 'codex' CLI this only drops "
               f"the transcript, the thread stays in the app{RESET}")
@@ -3770,11 +3986,15 @@ def confirm_delete(s: Session) -> bool:
     try:
         pages = [Path(p) for p in s.parts if Path(p).exists()]
         size = fmt_size(sum(p.stat().st_size for p in pages))
-        tail = read_window(pages[-1], 64 * 1024, tail=True)   # codex: the newest page
-        pat = r'"lastPrompt":"((?:[^"\\]|\\.)*)"' if s.tool == "claude" else r'"last_agent_message":"((?:[^"\\]|\\.)*)"'
-        mm = re.findall(pat, tail)
-        if mm:
-            preview = clean_title(json_unescape(mm[-1]))
+        # The last prompt (claude) or reply (codex) from the transcript's
+        # tail; agy's database is no text to search.
+        pat = {"claude": r'"lastPrompt":"((?:[^"\\]|\\.)*)"',
+               "codex": r'"last_agent_message":"((?:[^"\\]|\\.)*)"'}.get(s.tool)
+        if pat:
+            tail = read_window(pages[-1], 64 * 1024, tail=True)   # codex: the newest page
+            mm = re.findall(pat, tail)
+            if mm:
+                preview = clean_title(json_unescape(mm[-1]))
     except Exception:
         pass
     print(f"\n{RED}Delete this conversation permanently?{RESET}\n")
@@ -3787,7 +4007,7 @@ def confirm_delete(s: Session) -> bool:
         print(f"    size:      {size}")
     if preview:
         print(f"    {'last prompt' if s.tool == 'claude' else 'last reply '}: {DIM}{preview}{RESET}")
-    print(f"\n  {DIM}removed from disk, no undo (codex: via 'codex delete'){RESET}")
+    print(f"\n  {DIM}removed from disk, no undo (codex: via 'codex delete', agy: via 'agy conversations clean'){RESET}")
     if s.tool == "codex" and s.origin == "app" and not shutil.which("codex"):
         print(f"  {YELLOW}the Codex app keeps its own copy: without the 'codex' CLI this only drops "
               f"the transcript, the thread stays in the app{RESET}")
@@ -3897,7 +4117,9 @@ def exec_inline(cwd: str, argv: list, title: str, dry: bool, env_prefix: str = "
 # codex: the release's SHA256 sums), need no admin rights and no Node.js, and
 # put their tool on the PATH (a link in ~/.local/bin plus the shell rc file).
 INSTALLER_URL = {"claude": {"nt": "https://claude.ai/install.ps1", "posix": "https://claude.ai/install.sh"},
-                 "codex": {"nt": "https://chatgpt.com/codex/install.ps1", "posix": "https://chatgpt.com/codex/install.sh"}}
+                 "codex": {"nt": "https://chatgpt.com/codex/install.ps1", "posix": "https://chatgpt.com/codex/install.sh"},
+                 "agy": {"nt": "https://antigravity.google/cli/install.ps1",
+                         "posix": "https://antigravity.google/cli/install.sh"}}
 
 
 def installer_url(tool: str) -> str:
@@ -3916,6 +4138,8 @@ def tool_path(tool: str) -> str:
     dirs = [HOME / ".local" / "bin"]
     if os.name == "nt" and tool == "codex" and os.environ.get("LOCALAPPDATA"):
         dirs.append(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "OpenAI" / "Codex" / "bin")
+    if os.name == "nt" and tool == "agy" and os.environ.get("LOCALAPPDATA"):
+        dirs.append(Path(os.environ["LOCALAPPDATA"]) / "agy" / "bin")
     for d in dirs:
         if (d / exe).is_file():
             os.environ["PATH"] = str(d) + os.pathsep + os.environ.get("PATH", "")
@@ -3925,9 +4149,9 @@ def tool_path(tool: str) -> str:
 
 def tool_install(tool: str) -> dict:
     """Where a tool comes from on this machine: path, version, and how it was
-    installed - 'native' (claude's own installer), 'standalone' (codex's own
-    installer), 'npm', 'winget', 'brew', 'other', or '' when it is not
-    installed."""
+    installed - 'native' (claude's or agy's own installer), 'standalone'
+    (codex's own installer), 'npm', 'winget', 'brew', 'other', or '' when it
+    is not installed."""
     path = tool_path(tool)
     if not path:
         return {"tool": tool, "path": "", "real": "", "version": "", "method": ""}
@@ -3948,6 +4172,8 @@ def tool_install(tool: str) -> dict:
         method = "native"
     elif tool == "codex" and ((local and r.startswith(f"{local}/programs/openai/codex/")) or "/packages/standalone/" in r):
         method = "standalone"
+    elif tool == "agy" and ((local and r == f"{local}/agy/bin/agy.exe") or r == f"{home}/.local/bin/agy"):
+        method = "native"
     elif (roam and r.startswith(f"{roam}/npm/")) or "/node_modules/" in r:
         method = "npm"
     elif "/microsoft/winget/" in r:
@@ -3978,40 +4204,57 @@ def install_plan(st: dict) -> dict:
             sj = _json_at(Path(data_dir) / "settings.json")
             if isinstance(sj, dict) and str(sj.get("autoUpdatesChannel") or "") == "stable":
                 target = "stable"
+        # agy's Windows script hands extra words to `agy install`, and
+        # --skip-aliases keeps it out of the PowerShell profile (it would
+        # purge old agy / antigravity aliases there); its Unix script takes
+        # no such option (it stops on any) and runs as published.
         if os.name == "nt":
-            script = f"& ([scriptblock]::Create((irm {url}))) {target}" if target else f"irm {url} | iex"
+            script = (f"& ([scriptblock]::Create((irm {url}))) {target}" if target
+                      else f"& ([scriptblock]::Create((irm {url}))) --skip-aliases" if tool == "agy"
+                      else f"irm {url} | iex")
             plan["argv"] = [str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0"
                                  / "powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]
         else:
-            script = (f"curl -fsSL {url} | bash" + (f" -s {target}" if target else "")) if tool == "claude" \
-                else f"curl -fsSL {url} | sh"
+            script = ((f"curl -fsSL {url} | bash" + (f" -s {target}" if target else "")) if tool == "claude"
+                      else f"curl -fsSL {url} | bash" if tool == "agy"
+                      else f"curl -fsSL {url} | sh")
             plan["argv"] = ["sh", "-c", script]
         plan.update(kind="installer", verb="update" if method else "install", text=script, url=url)
         if tool == "claude":
             plan["note"] = ("Claude's published installer: it checks the download against a signed manifest and puts "
                             f"claude on your PATH ({target or 'latest'} channel, as in settings.json).")
-        else:
+        elif tool == "codex":
             plan["note"] = ("Codex's published installer: it checks the download against the release's SHA256 sums, "
                             f"keeps its package in the default account's data dir ({fmt_cwd(data_dir, 40)}) and puts "
                             "codex on your PATH" + ("; run again it updates in place." if method else "."))
+        else:
+            plan["note"] = ("Antigravity's published installer: it checks the download against the manifest's SHA-512 "
+                            "and puts agy on your PATH"
+                            + (", leaving your PowerShell profile alone (--skip-aliases)" if os.name == "nt"
+                               else " (it also removes old agy / antigravity aliases from your shell profile)")
+                            + ". agy then updates itself in the background.")
         return plan
     argv, note = [], ""
     if tool == "claude" and method == "native":
         argv, note = [st["path"], "update"], "Claude updates itself in place, on the channel set in settings.json."
-    elif method == "npm":
+    elif tool == "agy" and method == "native":
+        argv, note = [st["path"], "update"], ("agy updates itself in the background, at most every 15 minutes; "
+                                              "agy update fetches the newest one now.")
+    elif method == "npm" and tool in ("claude", "codex"):
         pkg = "@anthropic-ai/claude-code" if tool == "claude" else "@openai/codex"
         argv, note = ["npm", "install", "-g", f"{pkg}@latest"], "Installed with npm, so updated with npm (the vendor's documented command)."
     elif method == "winget" and tool == "claude":
         argv, note = ["winget", "upgrade", "Anthropic.ClaudeCode"], "Installed with WinGet, so updated with WinGet."
     elif method == "brew":
         m = re.search(r"/caskroom/([^/]+)/", st["real"].replace("\\", "/"), re.I)
-        cask = m.group(1) if m else ("claude-code" if tool == "claude" else "codex")
-        argv, note = ["brew", "upgrade", "--cask", cask], "Installed with Homebrew, so updated with Homebrew."
+        cask = m.group(1) if m else {"claude": "claude-code", "codex": "codex"}.get(tool, "")
+        if cask:
+            argv, note = ["brew", "upgrade", "--cask", cask], "Installed with Homebrew, so updated with Homebrew."
     if not argv:
         plan.update(verb="leave", note=f"{tool} is installed at {fmt_cwd(st['path'], 60)} by a method ccr does not "
                                        "manage - update it the way you installed it.")
         return plan
-    shown = ["claude"] + argv[1:] if argv[0] == st["path"] else argv
+    shown = [tool] + argv[1:] if argv[0] == st["path"] else argv
     plan.update(kind="command", verb="update", argv=argv, text=" ".join(shown), note=note)
     return plan
 
@@ -4021,8 +4264,9 @@ def account_missing(tool: str, root) -> str:
     command that fixes it: codex refuses a CODEX_HOME that does not exist,
     and claude would start from an empty dir. An account added on another
     PC has none here until this PC logs in (ccr.json may be synced, the
-    codex dirs are not)."""
-    if not root or not root.path or Path(root.path).is_dir():
+    codex dirs are not). agy: one account, and agy asks for the sign-in
+    itself at its first start."""
+    if tool == "agy" or not root or not root.path or Path(root.path).is_dir():
         return ""
     fix = ("claude auth login" if tool == "claude" else "codex login") if root.default \
         else local_fix(tool, root) if getattr(root, "local", False) \
@@ -4101,11 +4345,11 @@ def run_install(tool: str, dry: bool) -> bool:
 
 
 def install_page():
-    """Ctrl-T: claude and codex, their state here and what Enter runs.
+    """Ctrl-T: claude, codex and agy, their state here and what Enter runs.
     Returns the tool picked (after a confirmation), or None."""
-    print(f"{DIM}ccr: looking at claude and codex on this computer...{RESET}")
+    print(f"{DIM}ccr: looking at claude, codex and agy on this computer...{RESET}")
     rows, plans = [], {}
-    for t in ("claude", "codex"):
+    for t in TOOL_NAMES:
         st = tool_install(t)
         pl = install_plan(st)
         plans[t] = (st, pl)
@@ -4164,7 +4408,12 @@ def configured_model(tool: str, root_paths: list) -> dict:
     models, efforts, per_model = [], [], False
     for p in dict.fromkeys(root_paths):
         m = e = ""
-        if tool == "claude":
+        if tool == "agy":
+            # agy's settings.json (camelCase keys, like pickerGrouping)
+            j = _json_at(Path(p) / "settings.json")
+            if isinstance(j, dict):
+                m, e = str(j.get("model") or ""), str(j.get("effort") or "")
+        elif tool == "claude":
             j = _json_at(Path(p) / "settings.json")
             if isinstance(j, dict):
                 m, e = str(j.get("model") or ""), str(j.get("effortLevel") or "")
@@ -4219,6 +4468,13 @@ def model_choices(tool: str, root_paths: list) -> list:
 
     paths = list(dict.fromkeys(root_paths))
     cfg = configured_model(tool, paths)
+    if tool == "agy":
+        # what `agy models` lists for the signed-in account (no file keeps it)
+        for v, note in agy_models():
+            add(v, note, AGY_EFFORTS)
+        if cfg["model"] and cfg["model"] != "*":
+            add(cfg["model"], "the default in settings.json", AGY_EFFORTS)
+        return out
     if tool == "claude":
         for v, note in CLAUDE_ALIASES:
             add(v, note, CLAUDE_EFFORTS)
@@ -4256,17 +4512,48 @@ def effort_choices(tool: str, choices: list, model: str, configured: str) -> lis
         return list(hit[2])
     if tool == "claude":
         return list(CLAUDE_EFFORTS)
+    if tool == "agy":
+        return list(AGY_EFFORTS)
     return list(dict.fromkeys(e for c in choices for e in c[2])) or list(CODEX_EFFORTS)
 
 
+def agy_models() -> list:
+    """The models agy offers the signed-in account, as (value, note), from
+    `agy models` (text only, no JSON; no file keeps the list): the first word
+    of a line that looks like a model id (gemini-4-hydrogen-high), the rest
+    of the line as its note. Asked once per ccr run, with stdin closed and at
+    most 10 s; nothing when agy is missing, signed out or slow."""
+    global _AGY_MODELS
+    if _AGY_MODELS is not None:
+        return _AGY_MODELS
+    _AGY_MODELS = []
+    exe = tool_path("agy")
+    if not exe:
+        return _AGY_MODELS
+    try:
+        out = subprocess.run([exe, "models"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+                             env=dict(os.environ, NO_COLOR="1")).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return _AGY_MODELS
+    for line in out.splitlines():
+        ln = re.sub(r"^[\s*\-•>❯▸]+", "", re.sub(r"\033\[[0-9;?]*[A-Za-z]", "", line))
+        m = re.match(r"([a-z0-9][a-z0-9._]*-[a-z0-9._-]+)(?:\s+(.*))?$", ln)
+        if m and OPT_VALUE_RE.match(m.group(1)) and m.group(1) not in (v for v, _ in _AGY_MODELS):
+            _AGY_MODELS.append((m.group(1), (m.group(2) or "").strip()))
+    return _AGY_MODELS
+
+
+_AGY_MODELS = None
+
+
 def override_args(tool: str, model: str, effort: str) -> list:
-    """The flags that hand a model / effort to a resumed session: claude
-    --model / --effort, codex -m / -c model_reasoning_effort=."""
+    """The flags that hand a model / effort to a resumed session: claude and
+    agy --model / --effort, codex -m / -c model_reasoning_effort=."""
     a = []
     if model and OPT_VALUE_RE.match(model):
-        a += ["--model", model] if tool == "claude" else ["-m", model]
+        a += ["-m", model] if tool == "codex" else ["--model", model]
     if effort and OPT_VALUE_RE.match(effort):
-        a += ["--effort", effort] if tool == "claude" else ["-c", f"model_reasoning_effort={effort}"]
+        a += ["-c", f"model_reasoning_effort={effort}"] if tool == "codex" else ["--effort", effort]
     return a
 
 
@@ -4279,12 +4566,12 @@ def run_root_path(ctx, s) -> str:
             return r.path
     if s.root_path:
         return s.root_path
-    return str(claude_root() if s.tool == "claude" else codex_root())
+    return tool_default_root(s.tool)
 
 
 def _default_note(tool: str, val: str) -> str:
     """Where a tool's own setting comes from, for a "(no override)" row."""
-    src = "settings" if tool == "claude" else "config.toml"
+    src = {"claude": "settings", "codex": "config.toml", "agy": "settings.json"}.get(tool, "settings")
     if val == "*":
         return f"{src}: differs per account"
     return f"{src}: {val}" if val else f"{src}: not set"
@@ -4340,10 +4627,12 @@ def launch_options(picked: list, ctx):
         if model is None:
             return None
         out[key] = (model, "")
-    for tool in ("claude", "codex"):
+    for tool in TOOL_NAMES:
         rows_t = [x for x in picked if x.tool == tool and not x.local]
         if not rows_t:
             continue
+        if tool == "agy":
+            print(f"{DIM}ccr: asking agy for its models...{RESET}")
         paths = list(dict.fromkeys(run_root_path(ctx, x) for x in rows_t))
         cfg = configured_model(tool, paths)
         choices = model_choices(tool, paths)
@@ -4404,8 +4693,11 @@ def resume_argv(s: Session, local: bool = False) -> list:
     """The resume command; local=True leaves the model to local_args.
     Ctrl-Y, a copy: claude copies the transcript itself and takes the name at
     the start; codex's copy is made right before the start (new_codex_fork,
-    in launch), and FORK_ID stands for its id until then."""
-    if s.fork_name:
+    in launch), and FORK_ID stands for its id until then. agy makes a copy
+    only from inside (/fork): launch skips an agy row with a fork name."""
+    if s.tool == "agy":
+        argv = ["agy", "--conversation", s.id]
+    elif s.fork_name:
         argv = (["claude", "--resume", s.id, "--fork-session", "--name", s.fork_name] if s.tool == "claude"
                 else ["codex", "resume", FORK_ID])
     else:
@@ -4462,8 +4754,12 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
     opener = [] if terminal else url_opener()
     app_list, launch_list = [], []
     for s in picked:
-        if not UUID_RE.match(s.id):
+        if not (AGY_ID_RE if s.tool == "agy" else UUID_RE).match(s.id):
             print(f"ccr: skipping '{s.title}' - unexpected session id", file=sys.stderr)
+            continue
+        if s.tool == "agy" and s.fork_name:
+            print(f"ccr: '{s.title}' - agy makes a copy only from inside the conversation (/fork); skipped",
+                  file=sys.stderr)
             continue
         # Desktop-app threads go back to the app, not to a terminal tab. The
         # app reads the default dir and cannot be given one per launch, so
@@ -4488,8 +4784,10 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
             continue
         cwd = s.cwd
         if not cwd or not Path(cwd).is_dir():
-            if s.tool == "claude":
-                print(f"ccr: skipping 'claude · {s.title}' - recorded folder no longer exists: {cwd}",
+            # claude and agy resume from the folder the conversation belongs
+            # to (agy lists and resumes by folder); codex resumes anywhere.
+            if s.tool != "codex":
+                print(f"ccr: skipping '{s.tool} · {s.title}' - recorded folder no longer exists: {cwd}",
                       file=sys.stderr)
                 continue
             print(f"ccr: 'codex · {s.title}' - recorded folder missing ({cwd}), starting in {HOME}",
@@ -4789,6 +5087,8 @@ def _new_in_folder(folder: str, sessions: list, initial_name: str, dry: bool, ct
     if app_ok:
         extra.append(f"codex app\t{CYAN}codex{RESET}{DIM} app{RESET}{' ' * 2}{DIM}a new thread in the Codex "
                      f"desktop app, rooted at this folder{RESET}\tcodex app desktop")
+    # agy (v0.103): one account, no start name (/rename inside)
+    extra.append(f"agy\t{BLUE}agy{RESET}{' ' * 8}{DIM}Antigravity CLI · no start name - /rename inside{RESET}\tagy antigravity")
     extra.append(f"panel\t{MAGENTA}MAP{RESET}{' ' * 8}{DIM}multi-agent panel: several agents discuss one question "
                  f"until they agree{RESET}\tMAP multi-agent panel")
     tool = choose_tool(f"step 2: tool · {fmt_cwd(folder, 46)}", "asks for a session name",
@@ -6991,6 +7291,10 @@ def list_sessions(tool: str, ctx) -> list:
         for r in ctx.codex:
             f = codex_files(r)
             work.append(("codex", r, f, len(f[0]) + len(f[1])))
+    # agy: one index for all its conversations; no account to narrow to, so
+    # --root leaves it out.
+    if tool in ("agy", "all") and not ctx.root_filter:
+        work.append(("agy", agy_roots()[0], None, 1))
     loader_set(total=sum(w[3] for w in work))
     sessions, running = [], None
     for t, r, files, n in work:
@@ -6998,10 +7302,12 @@ def list_sessions(tool: str, ctx) -> list:
         loader_set(f"{t} \u00b7 {r.label or 'default'}")
         if t == "claude":
             sessions += claude_sessions(r, files)
-        else:
+        elif t == "codex":
             if n and running is None:
                 running = codex_running()
             sessions += codex_sessions(r, files, running if n else {})
+        elif t == "agy":
+            sessions += agy_sessions()
         if LOADER:
             LOADER.done = before + n
     return sessions
@@ -7041,9 +7347,11 @@ def normalize_argv(argv: list) -> list:
 
 def main():
     ap = argparse.ArgumentParser(prog="ccr",
-                                 description="Resume Claude Code / Codex conversations as terminal tabs.")
+                                 description="Resume Claude Code / Codex / Antigravity CLI (agy) conversations as terminal tabs.")
     ap.add_argument("query", nargs="*", help="pre-seed the picker filter (ccr kit)")
-    ap.add_argument("--tool", choices=["claude", "codex", "all"], default="all")
+    ap.add_argument("--tool", choices=["claude", "codex", "agy", "all"], default="all",
+                    help="list only this tool's conversations; with the account commands, the tool they act on "
+                         "(agy has no accounts)")
     ap.add_argument("--top", type=int, default=200, help="most recent sessions to list (0 = all)")
     ap.add_argument("-n", "--new", action="store_true",
                     help="start a new conversation (folder menu); trailing text prefills the name box")
@@ -7094,9 +7402,10 @@ def main():
     acc.add_argument("--disable-accounts", action="store_true",
                      help="do that for every account and turn multi-account mode off")
     ins = ap.add_argument_group("installing the tools")
-    ins.add_argument("--install", choices=["claude", "codex", "all"], default="",
-                     help="install or update claude / codex with the vendor's published installer, fetched from its "
-                          "official URL and run as published (Ctrl-T in the picker); all = both")
+    ins.add_argument("--install", choices=["claude", "codex", "agy", "all"], default="",
+                     help="install or update claude / codex / agy with the vendor's published installer, fetched "
+                          "from its official URL and run as published (Ctrl-T in the picker); all = claude and "
+                          "codex, agy only when named")
     upd = ap.add_argument_group("release channels")
     upd.add_argument("--update", action="store_true",
                      help="refresh this copy from its own channel (ccr: main, ccrtest: the test branch)")
@@ -7153,12 +7462,16 @@ def main():
             os.execve(sys.executable, [sys.executable, channel_path(channel_of(me), me)] + sys.argv[1:], env)
     if a.install:
         ok = True
+        # all = claude and codex; agy, which not everyone uses, only when named
         for t in (["claude", "codex"] if a.install == "all" else [a.install]):
             ok = run_install(t, a.dry_run) and ok
         sys.exit(0 if ok else 1)
     if a.accounts:
         show_accounts()
         return
+    if (a.add_account or a.remove_account) and a.tool == "agy":
+        sys.exit("ccr: agy keeps one account per user (its sign-in is in the system keychain) - there is no agy "
+                 "account to add or remove; /logout inside agy switches it.")
     if a.add_account or a.remove_account or a.disable_accounts:
         if a.dry_run:
             # The login flows are external processes, so --dry-run must stop
@@ -7346,6 +7659,10 @@ def main():
                 # A copy of the highlighted conversation under a name asked
                 # here, opened like Enter; from there it goes on on its own. The
                 # original stays as it is and may be open right now: no question.
+                if here and here[0].tool == "agy":
+                    print(f"{YELLOW}ccr: agy makes a copy only from inside the conversation - /fork there.{RESET}")
+                    pause("(Enter to continue)")
+                    continue
                 if here:
                     s = here[0]
                     dflt = f"{s.title} (copy)"

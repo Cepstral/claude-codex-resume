@@ -1,6 +1,6 @@
 # claude-codex-resume
 
-**One picker for your Claude Code and Codex CLI conversations.** `ccr` lists the past sessions of both tools in one list, most recent first. Mark the ones you want, press `Enter`, and each one reopens in a terminal tab of its own — in the folder it was started in, with the right resume command (`claude --resume <id>` / `codex resume <id>`).
+**One picker for your Claude Code and Codex CLI conversations** (and, since v0.103, those of Google's [Antigravity CLI](#agy-the-antigravity-cli-v0103), `agy`). `ccr` lists the past sessions of the tools in one list, most recent first. Mark the ones you want, press `Enter`, and each one reopens in a terminal tab of its own — in the folder it was started in, with the right resume command (`claude --resume <id>` / `codex resume <id>`).
 
 | | Windows | macOS / Linux |
 |---|---|---|
@@ -133,7 +133,8 @@ ccr -WhatIf            # print what would run, launch nothing (--dry-run)
 ccr -Usage             # start with the token-usage column on
 ccr -Panel "why does the import skip rows?"   # a MAP: 2-4 fresh agents discuss one question until they agree (quote it; -MAP too)
 ccr -Panel -Continue   # go on with a saved MAP: the same agents, in their own sessions
-ccr -Install codex     # install or update codex with its official installer (-Install all: both tools)
+ccr -Install codex     # install or update codex with its official installer (-Install all: claude and codex; -Install agy)
+ccr -Tool agy          # list only the Antigravity CLI's conversations (claude, codex, agy, all)
 ccr -AddAccount work   # add a second account (see "Several accounts")
 ccr -Root work         # list only the conversations of the account "work"
 ccr -Accounts          # which accounts exist, and who is logged in where
@@ -164,7 +165,7 @@ The line above the list names only the essentials. **`Ctrl+G`** (or **`F1`**) op
 | read the conversations again: a list left open does not see the ones started or changed since (the filter stays, the marks go) | `F5` | `F5` (`fn`+`F5` on a Mac keyboard) |
 | [find the window](#running-conversations-find-and-close) of a running conversation | `Ctrl+F` | `Ctrl-F` |
 | [close](#running-conversations-find-and-close) a running conversation | `Ctrl+X` | `Ctrl-X` |
-| [install / update](#installing-or-updating-claude-code-and-codex) Claude Code or Codex | `Ctrl+I` or `Ctrl+T` | `Ctrl-T` (fzf reads `Ctrl-I` as `Tab`) |
+| [install / update](#installing-or-updating-claude-code-codex-and-agy) Claude Code, Codex or agy | `Ctrl+I` or `Ctrl+T` | `Ctrl-T` (fzf reads `Ctrl-I` as `Tab`) |
 | [delete](#delete) | `Del` or `Ctrl+D` | `Del` (`fn`+`⌫`) or `Ctrl-D` |
 | the guide | `Ctrl+G` or `F1` — any key goes back | `Ctrl-G` or `F1` — `Enter` goes back |
 | cancel | `Esc` (clears the filter first) | `Esc` (clears the filter first; fzf 0.45+) |
@@ -319,19 +320,31 @@ Not for a background session (it has no window) or one open on another PC.
 - Running conversations are refused; marked together with others, they are kept and named on the confirmation.
 - `Ctrl+D` is for keyboards without a `Del` key (on a Mac keyboard `fn`+`⌫` is `Del`). On Windows `Ctrl+Backspace` deletes too. On macOS / Linux it does only where the terminal sends it as `^H`, apart from `Backspace`: Terminal.app sends the same byte for both, so there it stays Backspace (and where `Backspace` itself sends `^H`, `stty erase ^H`, `Ctrl-H` stays the filter's backspace).
 
-### Installing or updating Claude Code and Codex
+### Installing or updating Claude Code, Codex and agy
 
-`Ctrl+I` or `Ctrl+T` (Windows), `Ctrl-T` (macOS / Linux), or `ccr -Install codex` / `-Install all` from the command line. A page shows each tool's state on this PC (version and how it was installed, or *not installed*) and what `Enter` would run; a confirmation shows the exact command first, and `-WhatIf` only prints it.
+`Ctrl+I` or `Ctrl+T` (Windows), `Ctrl-T` (macOS / Linux), or `ccr -Install codex` / `-Install agy` / `-Install all` (Claude Code and Codex) from the command line. A page shows each tool's state on this PC (version and how it was installed, or *not installed*) and what `Enter` would run; a confirmation shows the exact command first, and `-WhatIf` only prints it.
 
-| | Claude Code | Codex |
-|---|---|---|
-| not installed | its vendor's installer: `irm https://claude.ai/install.ps1 \| iex` (Windows), `curl -fsSL https://claude.ai/install.sh \| bash` | `irm https://chatgpt.com/codex/install.ps1 \| iex` (Windows), `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` |
-| installed by its installer | `claude update` | the installer again (it updates in place; Codex has no update command) |
-| installed with npm / winget / Homebrew | `npm install -g <package>@latest`, `winget upgrade`, `brew upgrade --cask` | the same |
+| | Claude Code | Codex | agy (Antigravity CLI) |
+|---|---|---|---|
+| not installed | its vendor's installer: `irm https://claude.ai/install.ps1 \| iex` (Windows), `curl -fsSL https://claude.ai/install.sh \| bash` | `irm https://chatgpt.com/codex/install.ps1 \| iex` (Windows), `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` | `irm https://antigravity.google/cli/install.ps1`, run with `--skip-aliases` (Windows), `curl -fsSL https://antigravity.google/cli/install.sh \| bash` |
+| installed by its installer | `claude update` | the installer again (it updates in place; Codex has no update command) | `agy update` (agy also updates itself in the background) |
+| installed with npm / winget / Homebrew | `npm install -g <package>@latest`, `winget upgrade`, `brew upgrade --cask` | the same | left alone |
 
 - The installer is fetched from the official URL at that moment and run as published, in a separate shell; ccr keeps no copy of it. A tool installed any other way is left alone.
 - Claude's installer keeps the `stable` channel when `settings.json` has chosen it. On Windows it puts `claude.exe` in `~\.local\bin` without adding that folder to the PATH, so ccr adds it to the User PATH.
 - Codex's installer is always run with the default account's dir, where it keeps its package.
+- agy's Windows installer passes extra words to `agy install`: `--skip-aliases` keeps it from editing your PowerShell profile. Its macOS / Linux installer takes no options, so it runs as published (it removes old `agy` / `antigravity` aliases from your shell profile).
+
+### agy, the Antigravity CLI (v0.103)
+
+Google's [Antigravity CLI](https://antigravity.google) (`agy`) is the third tool in the list, in blue. Its conversations are listed with their title, folder and age; `Enter` reopens one with `agy --conversation <id>` in its folder, `Shift+Enter` picks a model (from `agy models`) and an effort, `Del` deletes it through `agy conversations clean`, and `Ctrl+N` → folder → `agy` (key `a`) starts a new one. What differs:
+
+- **One account.** agy keeps one signed-in account per user, in the system keychain, and nothing moves its data dir: no accounts, no `Tab` between accounts, no local accounts, no `@host`.
+- **A copy (`Ctrl+Y`)** is made inside agy, with `/fork`.
+- **Token usage (`Ctrl+K` / `Ctrl+J`)** is not read yet; `/usage` inside agy shows the quota.
+- agy keeps its conversations in SQLite databases (`~/.gemini/antigravity-cli`): ccr reads a copy of its index and never writes there. Such files must not sit in OneDrive, so each PC lists only its own agy conversations.
+
+Details and what is still open: [docs/agy.md](docs/agy.md).
 
 ### MAP, the multi-agent panel
 
