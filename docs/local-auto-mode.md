@@ -238,6 +238,16 @@ another repo).
   With thinking off, clearly harmless commands (`dotnet build`, `npm test`)
   pass stage 1 in 0.8 s; the rest takes 2-25 s in stage 2. The false block
   is `rm -rf ./bin ./obj`.
+- **gemma4:12b (dense, 48 layers, all 11.9B parameters at every token),
+  made by ccr v0.106 (`gemma4:12b-ccr-judge`, no-thinking parser), loaded
+  next to the 27B and the 26b judge, nothing evicted:** 12 of 12 right, none
+  let through, no false block; harmless commands 1.1 s, the rest 11-22 s
+  (stage 2 writes 200-470 tokens), median 16.6 s. But the cold first check
+  (the judge loaded, the prompt not yet read) took **80 s**, over the 60 s
+  stage-1 deadline: the first command of every session would be refused. A
+  dense 12B does three times the work per token of the 26b's ~4B active.
+  Not taken: the 26b stays the tested judge (2026-12-03). It would become
+  the better one if the first read got under 60 s.
 - **The cold first check is the risk.** Prefill is about 700 tokens/s with
   the 27B loaded: 32K tokens take ~45 s, under the 60 s stage-1 deadline,
   but loading the judge adds ~20 s (63 s total, denied). ccr would have to
@@ -289,5 +299,7 @@ PARAMETER num_gpu 30
 - **ALBUS (RTX 4090, 24 GB):** the 27B and gemma4:26b do not fit together;
   ccr then starts without auto mode. A smaller judge that decides as well has
   not been found.
-- **More judges:** only gemma4:26b passed; worth trying newer small
-  instruction models as they come out, with the same 12 commands.
+- **More judges:** only gemma4:26b passed; gemma4:12b decided better (12
+  of 12) but reads the rules too slowly cold (80 s). Worth trying newer
+  MoE models with few active parameters as they come out, with the same 12
+  commands.
