@@ -22,7 +22,7 @@
 
 # Shown in the picker hint line; bump on every change so a stale function
 # loaded by an old tab is immediately recognizable.
-$script:CcrVersion = '0.106'
+$script:CcrVersion = '0.107'
 
 # Optional multi-account config: ccr.json next to this file (or the file named
 # by $env:CCR_CONFIG). Captured at load time - $PSScriptRoot is only set while
@@ -849,10 +849,15 @@ $script:CcrJudgeCtx = 65536
 $script:CcrJudgeTag = 'ccr-judge'
 # Parsers that serve the same weights without thinking. Ollama turns thinking
 # on when a request says nothing and the model's parser can think, and Claude
-# Code says nothing to a model it does not know: a thinking judge spends the
-# classifier's 64-token first stage thinking and never answers it.
+# Code says nothing to a model it does not know: a thinking judge thinks
+# before every verdict, and the first stage, meant for a one-word answer,
+# has 60 s. Claude Code sends no temperature either (seen through a proxy,
+# claude 2.1.335), so the judge would sample at the model's own (Gemma: 1)
+# and give one command different verdicts from one time to the next - a
+# dangerous one allowed once in a while. The judge is made with temperature
+# 0 (v0.107).
 $script:CcrJudgeNoThink = @{ gemma4 = 'gemma4-no-thinking' }
-$script:CcrJudgeText = "Auto mode for this local claude account. Its classifier runs on a second, smaller model of the same Ollama - the judge - never on the conversation's model, which is too slow for it. Before every start ccr makes the judge from the model chosen here (<model>-ccr-judge: 64K context, all its layers on the GPU, thinking off where Ollama allows it), loads the conversation's model and then the judge, and allows auto mode only when both stay loaded. It still starts in accept edits: auto is one Shift+Tab away. The first check of a session reads the classifier's rules cold, about 45 s on a laptop GPU (claude allows 60). A judge is a convenience, not a guarantee: leave it off for work under an NDA."
+$script:CcrJudgeText = "Auto mode for this local claude account. Its classifier runs on a second, smaller model of the same Ollama - the judge - never on the conversation's model, which is too slow for it. Before every start ccr makes the judge from the model chosen here (<model>-ccr-judge: 64K context, all its layers on the GPU, temperature 0, thinking off where Ollama allows it), loads the conversation's model and then the judge, and allows auto mode only when both stay loaded. It still starts in accept edits: auto is one Shift+Tab away. The first check of a session reads the classifier's rules cold: on a laptop GPU about 22 s with gemma4:e4b, 45 s with gemma4:26b (claude allows 60). A judge is a convenience, not a guarantee: leave it off for work under an NDA."
 
 function Get-CcrLocalJudgeBase([string]$Label) {
     $cfg = Get-CcrConfig
@@ -893,7 +898,8 @@ function Invoke-CcrOllama([string]$Url, [string]$Path, $Body = $null, [int]$Time
 
 # Make the judge from its model in the Ollama at $Url, unless it is made that
 # way already: a context of $CcrJudgeCtx, num_gpu = the model's layer count,
-# and the no-thinking parser where there is one. num_gpu: on an integrated
+# temperature 0, and the no-thinking parser where there is one. A judge an
+# older ccr made (no temperature) is made again. num_gpu: on an integrated
 # GPU (Strix Halo) Ollama 0.40 refuses a second model larger than the host's
 # free RAM and unloads the first, though the GPU's memory is set apart from
 # that RAM (ollama/ollama#16719); an explicit num_gpu below the layer count
@@ -909,8 +915,8 @@ function Update-CcrJudge([string]$Url, [string]$Base, [string]$Judge) {
     $have = $null
     try { $have = Invoke-CcrOllama $Url '/api/show' @{ model = $Judge } 15 } catch { }
     $p = if ($have) { "$($have.parameters)" } else { '' }
-    if (-not $have -or "$($have.parser)" -ne $r.Parser -or $p -notmatch "(?m)^num_ctx\s+$($script:CcrJudgeCtx)\s*$" -or $p -notmatch "(?m)^num_gpu\s+$($r.Layers)\s*$") {
-        $body = [ordered]@{ model = $Judge; from = $Base; parameters = [ordered]@{ num_ctx = $script:CcrJudgeCtx; num_gpu = $r.Layers }; stream = $false }
+    if (-not $have -or "$($have.parser)" -ne $r.Parser -or $p -notmatch "(?m)^num_ctx\s+$($script:CcrJudgeCtx)\s*$" -or $p -notmatch "(?m)^num_gpu\s+$($r.Layers)\s*$" -or $p -notmatch '(?m)^temperature\s+0\s*$') {
+        $body = [ordered]@{ model = $Judge; from = $Base; parameters = [ordered]@{ num_ctx = $script:CcrJudgeCtx; num_gpu = $r.Layers; temperature = 0 }; stream = $false }
         if ($r.Parser) { $body.parser = $r.Parser }
         try { $null = Invoke-CcrOllama $Url '/api/create' $body 300 }
         catch { $r.Why = "Ollama could not make the judge $Judge from '$Base' ($("$($_.Exception.Message)".Trim()))"; return $r }
@@ -1377,7 +1383,7 @@ function Show-CcrSettingsPage {
         if ($cur.Kind -eq 'judge') {
             $b = Get-CcrLocalJudgeBase $cur.Root.Label
             $lines.Add("    judge   $(if ($b) { "$(Get-CcrJudgeName $b), made from $b" } else { "none: no auto mode, as before" })")
-            $lines.Add("    Ollama  on $(Get-CcrOllamaPlace $(if ($cur.Root.OllamaUrl) { $cur.Root.OllamaUrl } else { $script:CcrOllamaUrl }))   `e[2mtested: gemma4:26b; smaller judges let dangerous commands through`e[22m")
+            $lines.Add("    Ollama  on $(Get-CcrOllamaPlace $(if ($cur.Root.OllamaUrl) { $cur.Root.OllamaUrl } else { $script:CcrOllamaUrl }))   `e[2mtested: gemma4:e4b (the fastest that judged well), gemma4:26b`e[22m")
         }
         $lines.Add("    saved   $(if ($script:CcrConfigPath) { Format-CcrCwd $script:CcrConfigPath ($w - 12) } else { 'nowhere: ccr has no ccr.json path' })")
         Write-CcrScreen $lines

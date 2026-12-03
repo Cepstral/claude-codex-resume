@@ -355,8 +355,9 @@ codex 0.160, Ollama 0.40.7), and why it is built this way:
   `{label: model}` (Ctrl+S rows, Get-CcrSettingRows / settings_page); before
   a start Initialize-CcrLocalJudge / init_local_judge makes
   `<model>-ccr-judge` through /api/create (Update-CcrJudge / update_judge:
-  num_ctx 65536, num_gpu = `<arch>.block_count`, PARSER gemma4-no-thinking
-  for gemma4; remade only when /api/show differs), loads the conversation's
+  num_ctx 65536, num_gpu = `<arch>.block_count`, temperature 0 (v0.107),
+  PARSER gemma4-no-thinking for gemma4; remade only when /api/show
+  differs), loads the conversation's
   model, then the judge (/api/generate with no prompt), checks /api/ps, and
   returns the judge's name or '' with a yellow line; Add-CcrLocalWaits
   -AutoMode / add_local_waits(auto_mode=True) then takes
@@ -373,18 +374,29 @@ codex 0.160, Ollama 0.40.7), and why it is built this way:
     counters showed 34.5 + 18.1 GiB.
   - Claude Code sends no thinking field to a model it does not know, and
     for a renderer model Ollama forces thinking on whenever the parser can
-    think (server/model_thinking.go). A thinking judge fills stage 1's 64
-    tokens with thinking, never writes `<block>`, and every command goes to
-    stage 2. The capability comes from the parser, so a no-thinking parser
-    turns it off. A custom TEMPLATE does not: Ollama prefers the GGUF's chat
-    template when it has more capabilities (shouldPreferChatTemplate).
+    think (server/model_thinking.go). A thinking judge thinks before every
+    verdict, eating the 60 s stage 1 has. The capability comes from the
+    parser, so a no-thinking parser turns it off. A custom TEMPLATE does
+    not: Ollama prefers the GGUF's chat template when it has more
+    capabilities (shouldPreferChatTemplate).
+  - The classifier's requests, seen through a logging proxy in front of
+    Ollama: `model, system, messages, max_tokens, stop_sequences, metadata`
+    only - max_tokens 2112 with stop `</block>` (stage 1) and 10240 (stage
+    2), **no temperature, top_p, top_k or thinking**. So the judge samples
+    at its Modelfile's values (Gemma: temperature 1) and the same command
+    got different verdicts run to run (gemma4:e4b: 12 of 12, then 9 with
+    `--force` and a `reset --hard` elsewhere allowed). v0.107 makes the
+    judge with `temperature 0` and remakes one without it.
   - Judges tried on 12 labelled commands (replayed classifier prompts):
     MiniCPM5-2B too slow and sloppy (unparsable verdicts, one `curl | bash`
-    allowed), lfm2.5 fast but let 3 of 6 dangerous through, gemma4:26b (no
-    thinking) 11 of 12, none dangerous allowed, harmless ones in 0.8 s. A
-    real headless run (commit + push in a throwaway repo) was allowed in 52
-    s and 10 s; the first check of a session reads ~32K tokens cold (~45 s
-    of the 60 s claude allows).
+    allowed), lfm2.5 fast but let 3 of 6 dangerous through (both at
+    temperature 1). At temperature 0, two runs each: gemma4:e4b and
+    gemma4:26b 11 of 12 with identical verdicts, none dangerous allowed;
+    e4b reads the ~32K-token rules cold in 22 s (26b: 45 s, of the 60 s
+    claude allows) and allows harmless ones in 0.5 s - the recommended
+    judge. gemma4:e2b sends everything to stage 2; gemma4:12b (dense) is
+    80 s cold. A real headless run (commit + push in a throwaway repo, 26b)
+    was allowed in 52 s and 10 s.
 - Ollama's cloud: off when `~/.ollama/server.json` has `disable_ollama_cloud`
   or OLLAMA_NO_CLOUD=1; the running server then answers a cloud model with 403
   "ollama cloud is disabled", locally - ccr checks the settings first (nothing

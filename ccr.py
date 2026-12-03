@@ -40,7 +40,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.106"
+VERSION = "0.107"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -717,8 +717,8 @@ def settings_page(dry: bool):
             name = f"Auto mode '{r.label}'"
             # The preview is printf '%b': \\n is a line break there.
             rows.append(f"judge:{r.label}\t  {name:<{pad}} {GREEN + b + RESET if b else 'off'}\t"
-                        f"judge   {what}\\nOllama  on {ollama_place(r.ollama_url or OLLAMA_URL)}   tested: gemma4:26b; "
-                        f"smaller judges let dangerous commands through\\n\\n{JUDGE_TEXT}")
+                        f"judge   {what}\\nOllama  on {ollama_place(r.ollama_url or OLLAMA_URL)}   tested: gemma4:e4b "
+                        f"(the fastest that judged well), gemma4:26b\\n\\n{JUDGE_TEXT}")
         head = [hint(("Enter", "change"), ("Ctrl-O", "open the log folder"), ("Esc", "back"),
                      tail="saved in ccr.json: every computer that syncs it has the same ones"),
                 f"{DIM}log file   {fmt_cwd(str(log_file()), 70)}  ·  one file per computer and day, kept {LOG_DAYS} "
@@ -1370,15 +1370,22 @@ JUDGE_CTX = 65536
 JUDGE_TAG = "ccr-judge"
 # Parsers that serve the same weights without thinking. Ollama turns thinking
 # on when a request says nothing and the model's parser can think, and Claude
-# Code says nothing to a model it does not know: a thinking judge spends the
-# classifier's 64-token first stage thinking and never answers it.
+# Code says nothing to a model it does not know: a thinking judge thinks
+# before every verdict, and the first stage, meant for a one-word answer,
+# has 60 s. Claude Code sends no temperature either (seen through a proxy,
+# claude 2.1.335), so the judge would sample at the model's own (Gemma: 1)
+# and give one command different verdicts from one time to the next - a
+# dangerous one allowed once in a while. The judge is made with temperature
+# 0 (v0.107).
 JUDGE_NO_THINK = {"gemma4": "gemma4-no-thinking"}
 JUDGE_TEXT = ("Auto mode for this local claude account. Its classifier runs on a second, smaller model of the same "
               "Ollama - the judge - never on the conversation's model, which is too slow for it. Before every start "
               "ccr makes the judge from the model chosen here (<model>-ccr-judge: 64K context, all its layers on the "
-              "GPU, thinking off where Ollama allows it), loads the conversation's model and then the judge, and "
+              "GPU, temperature 0, thinking off where Ollama allows it), loads the conversation's model and then the "
+              "judge, and "
               "allows auto mode only when both stay loaded. It still starts in accept edits: auto is one Shift+Tab "
-              "away. The first check of a session reads the classifier's rules cold, about 45 s on a laptop GPU "
+              "away. The first check of a session reads the classifier's rules cold: on a laptop GPU about 22 s "
+              "with gemma4:e4b, 45 s with gemma4:26b "
               "(claude allows 60). A judge is a convenience, not a guarantee: leave it off for work under an NDA.")
 
 
@@ -1418,7 +1425,8 @@ def ollama_full_name(name: str) -> str:
 def update_judge(url: str, base: str, judge: str) -> dict:
     """Make the judge from its model in the Ollama at url, unless it is made
     that way already: a context of JUDGE_CTX, num_gpu = the model's layer
-    count, and the no-thinking parser where there is one. num_gpu: on an
+    count, temperature 0, and the no-thinking parser where there is one. A
+    judge an older ccr made (no temperature) is made again. num_gpu: on an
     integrated GPU (Strix Halo) Ollama 0.40 refuses a second model larger
     than the host's free RAM and unloads the first, though the GPU's memory
     is set apart from that RAM (ollama/ollama#16719); an explicit num_gpu
@@ -1447,9 +1455,10 @@ def update_judge(url: str, base: str, judge: str) -> dict:
     p = str((have or {}).get("parameters") or "")
     if (not have or str(have.get("parser") or "") != r["parser"]
             or not re.search(rf"(?m)^num_ctx\s+{JUDGE_CTX}\s*$", p)
-            or not re.search(rf"(?m)^num_gpu\s+{r['layers']}\s*$", p)):
-        body = {"model": judge, "from": base, "parameters": {"num_ctx": JUDGE_CTX, "num_gpu": r["layers"]},
-                "stream": False}
+            or not re.search(rf"(?m)^num_gpu\s+{r['layers']}\s*$", p)
+            or not re.search(r"(?m)^temperature\s+0\s*$", p)):
+        body = {"model": judge, "from": base,
+                "parameters": {"num_ctx": JUDGE_CTX, "num_gpu": r["layers"], "temperature": 0}, "stream": False}
         if r["parser"]:
             body["parser"] = r["parser"]
         try:
