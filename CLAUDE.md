@@ -184,6 +184,19 @@ Flags accept both spellings on both sides: the PowerShell one (`-Update`,
 Keys are the same on both sides wherever the terminal allows it, and when
 fzf cannot take a key the PowerShell picker adopts fzf's choice (the account
 page is Ctrl+A everywhere because fzf cannot tell Ctrl-M from Enter).
+Ctrl+S on Windows (v0.106): while the console's line input is on, conhost -
+and Windows Terminal through ConPTY - takes Ctrl+S as the Pause key and
+ReadKey never sees it (TreatControlCAsInput clears only processed input), so
+v0.104-0.105's settings page did not open from the PowerShell picker. The
+picker turns ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT off while it reads keys
+(Enter-CcrRawKeys) and back on wherever it hands the screen back
+(Exit-CcrRawKeys, after TreatControlCAsInput, which owns Ctrl+C). A new
+page that leaves the alt buffer to run something interactive does the same.
+ccr.py: not applicable, fzf reads the terminal raw. Tested by queueing keys
+with WriteConsoleInput in a console of its own (`Start-Process -Verb Open`,
+or the child inherits a redirected output and ccr refuses to start), from
+a thread that waits until the picker has drawn (queued before, some keys
+never reach it).
 Account per row (v0.85): in multi-account mode ccr.py's Tab cycles the
 account a row opens under like the PowerShell picker - none, its own (green
 dot), the other accounts of its tool (their legend number) - through a fzf

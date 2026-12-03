@@ -40,7 +40,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.105"
+VERSION = "0.106"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -570,7 +570,7 @@ def save_config(cfg: dict):
 # The settings page is built from this table, and the PowerShell version has
 # the same one ($CcrSettings). key = the ccr.json key, so a setting goes
 # wherever ccr.json goes (a synced folder: every computer that syncs it).
-# type: bool only, for now.
+# type: bool only (the judges are their own rows, see settings_page).
 SETTINGS = [
     {"key": "debugLog", "name": "Debug log", "type": "bool", "default": False,
      "text": "ccr writes down what it does, one line each, to find out later what went wrong: the start, the lists "
@@ -3712,8 +3712,8 @@ def picker_guide(ctx, lim=None, width: int = 0) -> list:
         ]),
         ("Managing", [
             ("Ctrl-A", "accounts: add one, log in, copy settings, remove, turn multi-account mode off"),
-            ("Ctrl-S", "settings, saved in ccr.json: for now the debug log, on or off (ccr --settings; ccr --log "
-                       "shows the last lines)"),
+            ("Ctrl-S", "settings, saved in ccr.json: the debug log, on or off (ccr --log shows the last lines), "
+                       "and auto mode for each local claude account, with a judge model (ccr --settings)"),
             ("Ctrl-F", "find the window of the running conversation of the highlighted row: it comes to the front "
                        "with its tab selected, and it blinks (iTerm2, Terminal.app, tmux)"),
             ("Ctrl-X", "close the running conversation of the highlighted row (it is kept)"),
@@ -8067,7 +8067,8 @@ def main():
     upd.add_argument("--channel", choices=["stable", "test"], default="",
                      help="install/refresh the side-by-side copy of that channel (test = ccrtest next to ccr)")
     ap.add_argument("--settings", action="store_true",
-                    help="the settings page (Ctrl-S in the picker), saved in ccr.json: for now the debug log")
+                    help="the settings page (Ctrl-S in the picker), saved in ccr.json: the debug log, and auto "
+                         "mode for the local claude accounts")
     ap.add_argument("--log", action="store_true",
                     help="the debug log: on or off, its files, and the last lines of this computer's")
     ap.add_argument("--version", action="version", version="ccr " + VERSION + " (python)")
@@ -8274,7 +8275,7 @@ def main():
             if tabs:
                 picked = tabs.read(index, sessions) or here
             if key == "ctrl-s":
-                # The settings page (v0.104) - for now the debug log.
+                # The settings page (v0.104): the debug log, the judges.
                 settings_page(a.dry_run)
                 continue
             if key in ("ctrl-g", "f1"):

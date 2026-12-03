@@ -22,7 +22,7 @@
 
 # Shown in the picker hint line; bump on every change so a stale function
 # loaded by an old tab is immediately recognizable.
-$script:CcrVersion = '0.105'
+$script:CcrVersion = '0.106'
 
 # Optional multi-account config: ccr.json next to this file (or the file named
 # by $env:CCR_CONFIG). Captured at load time - $PSScriptRoot is only set while
@@ -1948,6 +1948,44 @@ function New-CcrNativeType([string]$Name, [object[]]$Methods) {
         }
     }
     $tb.CreateType()
+}
+
+# Windows: while the console's line input is on, conhost (and Windows
+# Terminal, through ConPTY) takes Ctrl+S as the Pause key - it stops the
+# output, and ReadKey never gets the key. TreatControlCAsInput clears only
+# processed input, so the picker turns line input off (and echo, which needs
+# it) for as long as it reads keys (v0.106: Ctrl+S, the settings page, did
+# nothing). Returns the bits it turned off, or $null when there is nothing
+# to do (not Windows, no console, line input already off, a call failed).
+# Exit-CcrRawKeys turns those bits on again and leaves the rest of the mode
+# as it finds it: TreatControlCAsInput, put back just before, owns
+# processed input (Ctrl+C).
+function Enter-CcrRawKeys {
+    if (-not $IsWindows) { return $null }
+    try {
+        $k = New-CcrNativeType 'CcrConsole' @(
+            @{ Name = 'GetStdHandle'; Dll = 'kernel32.dll'; Returns = [IntPtr]; Params = @([int]) }
+            @{ Name = 'GetConsoleMode'; Dll = 'kernel32.dll'; Returns = [bool]; Params = @([IntPtr], [int].MakeByRefType()) }
+            @{ Name = 'SetConsoleMode'; Dll = 'kernel32.dll'; Returns = [bool]; Params = @([IntPtr], [int]) }
+        )
+        $h = $k::GetStdHandle(-10)   # STD_INPUT_HANDLE
+        $m = 0
+        if (-not $k::GetConsoleMode($h, [ref]$m) -or -not ($m -band 0x6)) { return $null }
+        if (-not $k::SetConsoleMode($h, ($m -band (-bnot 0x6)))) { return $null }   # ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
+        $m -band 0x6
+    }
+    catch { $null }
+}
+function Exit-CcrRawKeys($Bits) {
+    if ($null -eq $Bits) { return }
+    try {
+        $k = 'CcrConsole' -as [type]
+        if (-not $k) { return }
+        $h = $k::GetStdHandle(-10)
+        $m = 0
+        if ($k::GetConsoleMode($h, [ref]$m)) { $null = $k::SetConsoleMode($h, ($m -bor [int]$Bits)) }
+    }
+    catch { }
 }
 
 # Windows: the command lines of these processes, as @{ Id; CommandLine },
@@ -6453,7 +6491,7 @@ function Get-CcrPickerGuide([int]$Width, [bool]$AcctMode, [bool]$LimitsOn) {
             @('F5', 'read the conversations again, for the ones started or changed since the list opened: the filter stays, the marks go'))
         , @('Managing',
             @('Ctrl+A', 'accounts: add one, log in, copy settings, remove, turn multi-account mode off'),
-            @('Ctrl+S', 'settings, saved in ccr.json: for now the debug log, on or off (ccr -Settings; ccr -Log shows the last lines)'),
+            @('Ctrl+S', 'settings, saved in ccr.json: the debug log, on or off (ccr -Log shows the last lines), and auto mode for each local claude account, with a judge model (ccr -Settings)'),
             @('Ctrl+F', 'find the window of the running conversation of the highlighted row: it comes to the front with its tab selected, and its title blinks'),
             @('Ctrl+X', 'close the running conversation of the highlighted row (it is kept)'),
             @('Ctrl+I  or  Ctrl+T', 'install or update Claude Code, Codex and the Antigravity CLI (agy) with their official installers'),
@@ -7001,6 +7039,7 @@ function Select-CcrSession {
     $top = 0
     $prevCtrlC = [Console]::TreatControlCAsInput
     [Console]::TreatControlCAsInput = $true
+    $rawMode = Enter-CcrRawKeys   # Ctrl+S reaches ReadKey (v0.106)
     # Legacy codepages (e.g. 850/1252 on Italian Windows) have no glyph for the
     # marks/arrows and render "?" - write UTF-8 for the picker's lifetime.
     $prevEnc = [Console]::OutputEncoding
@@ -7189,6 +7228,7 @@ function Select-CcrSession {
                 # The installer draws on the main screen and may ask questions.
                 [Console]::Write("`e[?25h`e[?1049l")
                 [Console]::TreatControlCAsInput = $prevCtrlC
+                Exit-CcrRawKeys $rawMode; $rawMode = $null
                 try { $null = Invoke-CcrInstall -Tool $inst.Tool -WhatIf:$WhatIfPreference }
                 catch { Write-Warning "ccr: installing $($inst.Tool) failed: $_" }
                 Write-Host ''
@@ -7196,7 +7236,7 @@ function Select-CcrSession {
                 [void][Console]::ReadKey($true)
                 return [pscustomobject]@{ Restart = $true; Filter = $filter }
             }
-            # Ctrl+S: the settings page (v0.104) - for now the debug log.
+            # Ctrl+S: the settings page (v0.104): the debug log, the judges.
             if ($ctrl -and $k.Key -eq [ConsoleKey]::S) {
                 Show-CcrSettingsPage
                 continue
@@ -7211,6 +7251,7 @@ function Select-CcrSession {
                 # picker so the listing reflects the new ccr.json.
                 [Console]::Write("`e[?25h`e[?1049l")
                 [Console]::TreatControlCAsInput = $prevCtrlC
+                Exit-CcrRawKeys $rawMode; $rawMode = $null
                 try {
                     if ($WhatIfPreference) {
                         Write-Host "WhatIf: would $($act.Action) $(if ($act.Label) { "$($act.Tool) account '$($act.Label)'" } else { 'multi-account mode' })$(if ($act.CopySettings) { ' (copying the default account settings)' })." -ForegroundColor Yellow
@@ -7434,6 +7475,7 @@ function Select-CcrSession {
         [Console]::Write("`e[?25h`e[?1049l")
         [Console]::OutputEncoding = $prevEnc
         [Console]::TreatControlCAsInput = $prevCtrlC
+        Exit-CcrRawKeys $rawMode
     }
 }
 
@@ -7908,7 +7950,8 @@ function Resume-CcSessions {
         # (Ctrl+J) in the picker; 0 = ccr.json "usageHours", else 5 = the
         # length of Claude's usage window.
         [ValidateRange(0, 24 * 365)][int]$UsageHours = 0,
-        # The settings page (Ctrl+S in the picker): for now the debug log.
+        # The settings page (Ctrl+S in the picker): the debug log, and auto
+        # mode for the local claude accounts (their judges).
         [switch]$Settings,
         # The debug log: on or off, its files, the last lines of this PC's.
         [switch]$Log,
