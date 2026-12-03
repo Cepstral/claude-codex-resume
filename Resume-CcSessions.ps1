@@ -22,7 +22,7 @@
 
 # Shown in the picker hint line; bump on every change so a stale function
 # loaded by an old tab is immediately recognizable.
-$script:CcrVersion = '0.104'
+$script:CcrVersion = '0.105'
 
 # Optional multi-account config: ccr.json next to this file (or the file named
 # by $env:CCR_CONFIG). Captured at load time - $PSScriptRoot is only set while
@@ -668,10 +668,12 @@ stream_idle_timeout_ms = $script:CcrLocalCodexIdleMs
 
 # Add the long waits above to a local account's files where they are missing,
 # and in claude's env and permissions any key a newer ccr pins (an account
-# made by an older one lacks it). A value already there is never changed.
-# A file it cannot read or parse is left as it is (written back, it would
-# lose what it holds); the check before a start reports it.
-function Add-CcrLocalWaits([string]$Tool, [string]$Dir) {
+# made by an older one lacks it). A value already there is never changed,
+# but for -AutoMode (a judge is ready for this start, v0.105): then
+# disableAutoMode is taken out instead, and the next start without a judge
+# puts it back. A file it cannot read or parse is left as it is (written
+# back, it would lose what it holds); the check before a start reports it.
+function Add-CcrLocalWaits([string]$Tool, [string]$Dir, [switch]$AutoMode) {
     if ($Tool -eq 'claude') {
         $sj = Join-Path $Dir 'settings.json'
         try { $cfg = Get-Content -LiteralPath $sj -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { return }
@@ -680,10 +682,12 @@ function Add-CcrLocalWaits([string]$Tool, [string]$Dir) {
         foreach ($m in $script:CcrLocalClaudeEnv, $script:CcrLocalClaudeWaitEnv) { foreach ($k in $m.Keys) { $want[$k] = $m[$k] } }
         $miss = @($want.Keys | Where-Object { -not $cfg.env.PSObject.Properties[$_] })
         if (-not $cfg.PSObject.Properties['permissions'] -or -not $cfg.permissions) { $cfg | Add-Member -NotePropertyName permissions -NotePropertyValue ([pscustomobject]@{}) -Force }
-        $missPerm = @($script:CcrLocalClaudePerms.Keys | Where-Object { -not $cfg.permissions.PSObject.Properties[$_] })
-        if (-not $miss.Count -and -not $missPerm.Count) { return }
+        $missPerm = @($script:CcrLocalClaudePerms.Keys | Where-Object { -not ($AutoMode -and $_ -eq 'disableAutoMode') -and -not $cfg.permissions.PSObject.Properties[$_] })
+        $drop = [bool]($AutoMode -and $cfg.permissions.PSObject.Properties['disableAutoMode'])
+        if (-not $miss.Count -and -not $missPerm.Count -and -not $drop) { return }
         foreach ($k in $miss) { $cfg.env | Add-Member -NotePropertyName $k -NotePropertyValue $want[$k] }
         foreach ($k in $missPerm) { $cfg.permissions | Add-Member -NotePropertyName $k -NotePropertyValue $script:CcrLocalClaudePerms[$k] }
+        if ($drop) { $cfg.permissions.PSObject.Properties.Remove('disableAutoMode') }
         $cfg | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $sj -Encoding utf8NoBOM
         return
     }
@@ -817,13 +821,160 @@ function Get-CcrLocalArgs([string]$Tool, [string]$RootPath, [string]$Model, [str
 
 # ...and with this environment besides the account's dir: claude's model
 # tiers all set to the model, so subagents and its small background calls run
-# it too (Ollama has nothing else to answer them with).
-function Get-CcrLocalEnv([string]$Tool, [string]$Model) {
+# it too (Ollama has nothing else to answer them with). With a judge ready
+# (Initialize-CcrLocalJudge), auto mode's classifier runs on the judge.
+function Get-CcrLocalEnv([string]$Tool, [string]$Model, [string]$Judge = '') {
     $e = [ordered]@{}
     if ($Tool -eq 'claude') {
         foreach ($k in 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL') { $e[$k] = $Model }
+        if ($Judge) { $e['CLAUDE_CODE_AUTO_MODE_MODEL'] = $Judge }
     }
     $e
+}
+
+# Auto mode in a local claude account (v0.105): its classifier runs on a
+# second, smaller model of the same Ollama - the judge - never on the
+# conversation's model, which is too slow for it (v0.96, above). ccr.json
+# "claudeLocalJudges": { "<label>": "<model>" } names the model a judge is
+# made from (Ctrl+S). Before a start ccr makes the judge (Update-CcrJudge),
+# loads the conversation's model and then the judge into that Ollama, and
+# checks that both stayed loaded; only then does the start get auto mode:
+# CLAUDE_CODE_AUTO_MODE_MODEL in its environment, disableAutoMode taken out
+# of settings.json. It still starts in accept edits; auto is one Shift+Tab
+# away. Anything wrong: a yellow line, and the start goes on without auto
+# mode, as before. Codex: not done yet (whether its auto review can run on a
+# model of its own is not researched; it keeps approvals_reviewer=user).
+# What was measured: docs/local-auto-mode.md.
+$script:CcrJudgeCtx = 65536
+$script:CcrJudgeTag = 'ccr-judge'
+# Parsers that serve the same weights without thinking. Ollama turns thinking
+# on when a request says nothing and the model's parser can think, and Claude
+# Code says nothing to a model it does not know: a thinking judge spends the
+# classifier's 64-token first stage thinking and never answers it.
+$script:CcrJudgeNoThink = @{ gemma4 = 'gemma4-no-thinking' }
+$script:CcrJudgeText = "Auto mode for this local claude account. Its classifier runs on a second, smaller model of the same Ollama - the judge - never on the conversation's model, which is too slow for it. Before every start ccr makes the judge from the model chosen here (<model>-ccr-judge: 64K context, all its layers on the GPU, thinking off where Ollama allows it), loads the conversation's model and then the judge, and allows auto mode only when both stay loaded. It still starts in accept edits: auto is one Shift+Tab away. The first check of a session reads the classifier's rules cold, about 45 s on a laptop GPU (claude allows 60). A judge is a convenience, not a guarantee: leave it off for work under an NDA."
+
+function Get-CcrLocalJudgeBase([string]$Label) {
+    $cfg = Get-CcrConfig
+    $j = if ($cfg -and $cfg.PSObject.Properties['claudeLocalJudges']) { $cfg.claudeLocalJudges }
+    if ($j -and $j.PSObject.Properties[$Label]) { "$($j.$Label)".Trim() } else { '' }
+}
+
+# Into ccr.json; '' takes the account's judge out.
+function Set-CcrLocalJudgeBase([string]$Label, [string]$Model) {
+    $cfg = Get-CcrConfig
+    if (-not $cfg) { $cfg = [pscustomobject]@{} }
+    $j = if ($cfg.PSObject.Properties['claudeLocalJudges'] -and $cfg.claudeLocalJudges) { $cfg.claudeLocalJudges } else { [pscustomobject]@{} }
+    if ($Model) { $j | Add-Member -NotePropertyName $Label -NotePropertyValue $Model -Force }
+    elseif ($j.PSObject.Properties[$Label]) { $j.PSObject.Properties.Remove($Label) }
+    $cfg | Add-Member -NotePropertyName claudeLocalJudges -NotePropertyValue $j -Force
+    Save-CcrConfig $cfg
+}
+
+# The judge made from a model: the last part of its name, its tag and
+# -ccr-judge, lowercase (gemma4:26b -> gemma4:26b-ccr-judge).
+function Get-CcrJudgeName([string]$Base) {
+    $name, $tag = $Base -split ':', 2
+    $name = @($name -split '/')[-1]
+    "${name}:$(if ($tag) { $tag } else { 'latest' })-$($script:CcrJudgeTag)".ToLowerInvariant()
+}
+
+function Test-CcrJudgeName([string]$Name) { $Name -match "-$([regex]::Escape($script:CcrJudgeTag))$" }
+
+# A model name with its tag (Ollama's names: lfm2.5 is lfm2.5:latest).
+function Get-CcrOllamaFullName([string]$Name) { if ($Name -match ':') { $Name } else { "${Name}:latest" } }
+
+# One request to an Ollama, never through a proxy; a body goes as UTF-8 JSON.
+function Invoke-CcrOllama([string]$Url, [string]$Path, $Body = $null, [int]$TimeoutSec = 10) {
+    if ($null -eq $Body) { return Invoke-RestMethod -Uri "$Url$Path" -TimeoutSec $TimeoutSec -NoProxy }
+    $json = $Body | ConvertTo-Json -Depth 10 -Compress
+    Invoke-RestMethod -Uri "$Url$Path" -Method Post -Body ([Text.Encoding]::UTF8.GetBytes($json)) -ContentType 'application/json' -TimeoutSec $TimeoutSec -NoProxy
+}
+
+# Make the judge from its model in the Ollama at $Url, unless it is made that
+# way already: a context of $CcrJudgeCtx, num_gpu = the model's layer count,
+# and the no-thinking parser where there is one. num_gpu: on an integrated
+# GPU (Strix Halo) Ollama 0.40 refuses a second model larger than the host's
+# free RAM and unloads the first, though the GPU's memory is set apart from
+# that RAM (ollama/ollama#16719); an explicit num_gpu below the layer count
+# + 1 skips that check, and only the output layer runs on the CPU.
+function Update-CcrJudge([string]$Url, [string]$Base, [string]$Judge) {
+    $r = [pscustomobject]@{ Why = ''; Thinks = $false; Made = $false; Parser = ''; Layers = 0 }
+    try { $b = Invoke-CcrOllama $Url '/api/show' @{ model = $Base } 15 }
+    catch { $r.Why = "Ollama does not describe the judge's model '$Base' ($("$($_.Exception.Message)".Trim()))"; return $r }
+    $arch = "$($b.model_info.'general.architecture')"
+    if ($arch -and $b.model_info.PSObject.Properties["$arch.block_count"]) { $r.Layers = [int]$b.model_info."$arch.block_count" }
+    if ($r.Layers -le 0) { $r.Why = "Ollama does not say how many layers '$Base' has"; return $r }
+    $r.Parser = if ($script:CcrJudgeNoThink.ContainsKey("$($b.parser)")) { $script:CcrJudgeNoThink["$($b.parser)"] } else { "$($b.parser)" }
+    $have = $null
+    try { $have = Invoke-CcrOllama $Url '/api/show' @{ model = $Judge } 15 } catch { }
+    $p = if ($have) { "$($have.parameters)" } else { '' }
+    if (-not $have -or "$($have.parser)" -ne $r.Parser -or $p -notmatch "(?m)^num_ctx\s+$($script:CcrJudgeCtx)\s*$" -or $p -notmatch "(?m)^num_gpu\s+$($r.Layers)\s*$") {
+        $body = [ordered]@{ model = $Judge; from = $Base; parameters = [ordered]@{ num_ctx = $script:CcrJudgeCtx; num_gpu = $r.Layers }; stream = $false }
+        if ($r.Parser) { $body.parser = $r.Parser }
+        try { $null = Invoke-CcrOllama $Url '/api/create' $body 300 }
+        catch { $r.Why = "Ollama could not make the judge $Judge from '$Base' ($("$($_.Exception.Message)".Trim()))"; return $r }
+        $r.Made = $true
+        try { $have = Invoke-CcrOllama $Url '/api/show' @{ model = $Judge } 15 } catch { $have = $null }
+    }
+    # Thinks: its parser can think and nothing says it starts off.
+    $r.Thinks = [bool]($have -and @($have.capabilities) -contains 'thinking' -and -not ($have.thinking -and $have.thinking.default -eq $false))
+    $r
+}
+
+# Before a start of a local claude account with this model: the judge's name
+# when the start may have auto mode, '' when not (why: in yellow and in the
+# log). Once per run per Ollama, model and judge (several rows of one
+# account). -WhatIf: checks what it can without changing Ollama.
+$script:CcrJudgeReady = @{}
+function Initialize-CcrLocalJudge([string]$Tool, [object]$Root, [string]$Model) {
+    if ($Tool -ne 'claude' -or -not $Root -or -not $Root.Local -or -not $Model) { return '' }
+    $base = Get-CcrLocalJudgeBase $Root.Label
+    if (-not $base) { return '' }
+    $url = if ("$($Root.OllamaUrl)") { "$($Root.OllamaUrl)" } else { $script:CcrOllamaUrl }
+    $judge = Get-CcrJudgeName $base
+    $key = "$url|$Model|$judge"
+    if ($script:CcrJudgeReady.ContainsKey($key)) { return $script:CcrJudgeReady[$key] }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $models = @((Get-CcrOllamaState $url).Models | ForEach-Object { Get-CcrOllamaFullName $_ })
+    $why = if (Test-CcrCloudModel $base) { "the judge's model '$base' is an Ollama cloud model" }
+    elseif ((Get-CcrOllamaFullName $base) -notin $models) { "the judge's model '$base' is not installed in Ollama on $(Get-CcrOllamaPlace $url) - ollama pull $base there, or Ctrl+S picks another one" }
+    elseif ((Get-CcrOllamaFullName $base) -eq (Get-CcrOllamaFullName $Model)) { "the judge's model '$base' is the conversation's model too - Ctrl+S picks a smaller one" }
+    else { '' }
+    $thinks = $false
+    if (-not $why -and $WhatIfPreference) {
+        Write-Host "WhatIf: would make the judge $judge from $base, load $Model and then $judge into Ollama on $(Get-CcrOllamaPlace $url), and allow auto mode."
+    }
+    elseif (-not $why) {
+        $u = Update-CcrJudge $url $base $judge
+        $why = $u.Why; $thinks = $u.Thinks
+        if ($u.Made) { Write-CcrLog local judge-made @{ acct = "$($Root.Label)"; base = $base; judge = $judge; parser = $u.Parser; layers = $u.Layers } }
+        if (-not $why) {
+            # The conversation's model first: loaded after the judge, Ollama's
+            # check above would unload the judge to make room.
+            Write-Host "ccr: loading $Model, then the judge $judge, into Ollama for auto mode..." -ForegroundColor DarkGray
+            foreach ($m in $Model, $judge) {
+                try { $null = Invoke-CcrOllama $url '/api/generate' @{ model = $m } 900 }
+                catch { $why = "Ollama could not load $m ($("$($_.Exception.Message)".Trim()))"; break }
+            }
+        }
+        if (-not $why) {
+            $loaded = @()
+            try { $loaded = @((Invoke-CcrOllama $url '/api/ps' $null 10).models | Where-Object { $_ } | ForEach-Object { Get-CcrOllamaFullName "$($_.name)" }) }
+            catch { Write-CcrLog local judge-ps-failed @{ acct = "$($Root.Label)" } -Err $_ }
+            $gone = @($Model, $judge | Where-Object { (Get-CcrOllamaFullName $_) -notin $loaded })
+            if ($gone.Count) { $why = "$($gone -join ' and ') did not stay loaded next to the other model - they do not fit together in that Ollama" }
+        }
+    }
+    $res = if ($why) { '' } else { $judge }
+    Write-CcrLog local judge @{ tool = $Tool; acct = "$($Root.Label)"; model = $Model; judge = $judge; thinks = $thinks; result = $(if ($why) { $why } else { 'ok' }); s = [Math]::Round($clock.Elapsed.TotalSeconds, 1); dry = [bool]$WhatIfPreference }
+    if ($why) {
+        Write-Host "ccr: no auto mode this time - $why." -ForegroundColor Yellow
+        if (-not $WhatIfPreference) { Start-Sleep -Seconds 3 }
+    }
+    elseif ($thinks) { Write-Host "ccr: the judge $judge thinks before it answers (Ollama has no switch for it here): every check takes the classifier's slower second stage." -ForegroundColor Yellow }
+    $script:CcrJudgeReady[$key] = $res
+    $res
 }
 
 # The model a conversation last ran with, from its transcript's tail: the
@@ -1185,25 +1336,36 @@ function Open-CcrFolder([string]$Dir) {
     catch { Show-CcrNotice "ccr: cannot open $Dir ($_)" }
 }
 
-# Ctrl+S in the picker, or ccr -Settings: one row per setting of the table
-# above; Enter changes the highlighted one, Ctrl+O opens the folder of the
-# log. Runs inside the alt buffer.
+# The rows of the settings page: the table above, then one "Auto mode" row
+# per local claude account (its judge, v0.105).
+function Get-CcrSettingRows {
+    @(foreach ($st in $script:CcrSettings) { [pscustomobject]@{ Kind = 'bool'; Key = $st.Key; Name = $st.Name; Text = $st.Text; Root = $null } })
+    @(foreach ($r in @(Get-CcrRoots claude | Where-Object { $_.Local })) { [pscustomobject]@{ Kind = 'judge'; Key = 'claudeLocalJudges'; Name = "Auto mode '$($r.Label)'"; Text = $script:CcrJudgeText; Root = $r } })
+}
+
+# Ctrl+S in the picker, or ccr -Settings: one row per setting; Enter changes
+# the highlighted one (a judge row: the model chooser), Ctrl+O opens the
+# folder of the log. Runs inside the alt buffer.
 function Show-CcrSettingsPage {
     $dot = [char]0x00B7
     $cursor = 0
     while ($true) {
         $w = [Math]::Max(40, [Console]::WindowWidth - 1)
+        $rows = @(Get-CcrSettingRows)
+        $cursor = [Math]::Min($cursor, $rows.Count - 1)
+        $pad =[Math]::Max(16, (@($rows | ForEach-Object { $_.Name.Length }) | Measure-Object -Maximum).Maximum)
         $lines = [System.Collections.Generic.List[string]]::new()
         $lines.Add("`e[1mSettings`e[22m  `e[2msaved in ccr.json: every PC that syncs it has the same ones`e[22m")
         $lines.Add("`e[2m$([char]0x2191)$([char]0x2193) move $dot Enter change $dot Ctrl+O open the log folder $dot Esc back`e[22m")
-        for ($i = 0; $i -lt $script:CcrSettings.Count; $i++) {
-            $st = $script:CcrSettings[$i]
-            $val = if (Get-CcrSetting $st.Key) { "`e[32mon`e[39m " } else { 'off' }
-            $row = "  $($st.Name.PadRight(16)) $val"
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            $st = $rows[$i]
+            $val = if ($st.Kind -eq 'judge') { $b = Get-CcrLocalJudgeBase $st.Root.Label; if ($b) { "`e[32m$b`e[39m" } else { 'off' } }
+            elseif (Get-CcrSetting $st.Key) { "`e[32mon`e[39m " } else { 'off' }
+            $row = "  $($st.Name.PadRight($pad)) $val"
             if ($i -eq $cursor) { $row = "`e[7m$row`e[27m" }
             $lines.Add($row)
         }
-        $cur = $script:CcrSettings[$cursor]
+        $cur = $rows[$cursor]
         $lines.Add('')
         foreach ($l in @(Split-CcrText $cur.Text ($w - 4))) { $lines.Add("    $l") }
         $lines.Add('')
@@ -1211,6 +1373,11 @@ function Show-CcrSettingsPage {
             $lines.Add("    file    $(Format-CcrCwd (Get-CcrLogFile) ($w - 12))")
             $lines.Add("            `e[2mone file per PC and day, kept $($script:CcrLogDays) days; ccr -Log shows the last lines`e[22m")
             if (Test-CcrDebugEnv) { $lines.Add("            `e[33mon for this run anyway: CCR_DEBUG is set`e[39m") }
+        }
+        if ($cur.Kind -eq 'judge') {
+            $b = Get-CcrLocalJudgeBase $cur.Root.Label
+            $lines.Add("    judge   $(if ($b) { "$(Get-CcrJudgeName $b), made from $b" } else { "none: no auto mode, as before" })")
+            $lines.Add("    Ollama  on $(Get-CcrOllamaPlace $(if ($cur.Root.OllamaUrl) { $cur.Root.OllamaUrl } else { $script:CcrOllamaUrl }))   `e[2mtested: gemma4:26b; smaller judges let dangerous commands through`e[22m")
         }
         $lines.Add("    saved   $(if ($script:CcrConfigPath) { Format-CcrCwd $script:CcrConfigPath ($w - 12) } else { 'nowhere: ccr has no ccr.json path' })")
         Write-CcrScreen $lines
@@ -1225,9 +1392,20 @@ function Show-CcrSettingsPage {
         }
         switch ($k.Key) {
             'UpArrow' { if ($cursor -gt 0) { $cursor-- } }
-            'DownArrow' { if ($cursor -lt $script:CcrSettings.Count - 1) { $cursor++ } }
+            'DownArrow' { if ($cursor -lt $rows.Count - 1) { $cursor++ } }
             'Escape' { return }
             'Enter' {
+                if ($cur.Kind -eq 'judge') {
+                    $label = $cur.Root.Label
+                    $b = Get-CcrLocalJudgeBase $label
+                    $pick = Select-CcrOllamaModel -Root $cur.Root -Tool claude -Current $b -ForJudge
+                    if ($null -eq $pick -or $pick -eq $b) { continue }
+                    if ($WhatIfPreference) { Show-CcrNotice "WhatIf: would set the judge of '$label' to $(if ($pick) { $pick } else { 'off' }) in ccr.json." '33'; continue }
+                    try { Set-CcrLocalJudgeBase $label $pick }
+                    catch { Show-CcrNotice "$($_.Exception.Message)"; continue }
+                    Write-CcrLog settings set @{ key = $cur.Key; acct = $label; value = $pick }
+                    continue
+                }
                 $new = -not (Get-CcrSetting $cur.Key)
                 if ($WhatIfPreference) { Show-CcrNotice "WhatIf: would turn '$($cur.Name)' $(if ($new) { 'on' } else { 'off' }) in ccr.json." '33'; continue }
                 if (-not $new) { Write-CcrLog settings set @{ key = $cur.Key; value = $new } }   # the last line before it stops
@@ -3578,21 +3756,26 @@ function Select-CcrRoot {
 # its Ollama, cloud ones left out, the one picked last time first.
 # Checks the account and Ollama first (a notice instead when something is
 # wrong). Returns the model, or $null on Esc. Inside the caller's alt buffer.
+# -ForJudge (Ctrl+S, v0.105): the model a judge is made from - an "off" row
+# first (returns ''), judges themselves left out, -Current the one set now.
 function Select-CcrOllamaModel {
-    param([Parameter(Mandatory)][object]$Root, [Parameter(Mandatory)][ValidateSet('claude', 'codex')][string]$Tool, [string]$Current = '')
+    param([Parameter(Mandatory)][object]$Root, [Parameter(Mandatory)][ValidateSet('claude', 'codex')][string]$Tool, [string]$Current = '', [switch]$ForJudge)
     $bad = Get-CcrLocalProblem $Tool $Root '' -Refresh
     if ($bad) { Show-CcrNotice $bad; return $null }
     $url = if ("$($Root.OllamaUrl)") { "$($Root.OllamaUrl)" } else { $script:CcrOllamaUrl }
     $models = @((Get-CcrOllamaState $url).Models)
     if (-not $models.Count) { Show-CcrNotice "ccr: Ollama on $(Get-CcrOllamaPlace $url) has no local model - ollama pull <model> there"; return $null }
-    if (-not $Current) { $Current = Get-CcrLocalLastModel $Tool $Root.Label }
+    if ($ForJudge) { $models = @('') + @($models | Where-Object { -not (Test-CcrJudgeName $_) }) }
+    elseif (-not $Current) { $Current = Get-CcrLocalLastModel $Tool $Root.Label }
     $cursor = [Math]::Max(0, [array]::IndexOf($models, $Current))
+    $title = if ($ForJudge) { "judge for auto mode in the local claude account '$($Root.Label)'" } else { "model for the local $Tool account '$($Root.Label)'" }
     while ($true) {
         $sb = [System.Text.StringBuilder]::new()
-        [void]$sb.Append("`e[H").Append("model for the local $Tool account '$($Root.Label)' $([char]0x00B7) Ollama on $(Get-CcrOllamaPlace $url)").Append("`e[K`n")
+        [void]$sb.Append("`e[H").Append("$title $([char]0x00B7) Ollama on $(Get-CcrOllamaPlace $url)").Append("`e[K`n")
         [void]$sb.Append("`e[2m$([char]0x2191)$([char]0x2193) move $([char]0x00B7) Enter choose $([char]0x00B7) Esc back`e[22m`e[K")
         for ($i = 0; $i -lt $models.Count; $i++) {
-            $row = "  $($models[$i])$(if ($models[$i] -eq $Current) { "  `e[2m(last used)`e[22m" })"
+            $row = if (-not $models[$i]) { "  off  `e[2mno auto mode: starts in accept edits, as before$(if (-not $Current) { ' (now)' })`e[22m" }
+            else { "  $($models[$i])$(if ($models[$i] -eq $Current) { "  `e[2m($(if ($ForJudge) { 'now' } else { 'last used' }))`e[22m" })" }
             if ($i -eq $cursor) { $row = "`e[7m$row`e[27m" }
             [void]$sb.Append("`n").Append($row).Append("`e[K")
         }
@@ -8124,9 +8307,10 @@ function Resume-CcSessions {
             $bad = Get-CcrLocalProblem $newTool $newRoot $newModel -Refresh
             if (-not $bad -and -not $newModel) { $bad = "ccr: no model chosen for the local $newTool account '$($newRoot.Label)'" }
             if ($bad) { Write-CcrLog launch new-failed @{ tool = $newTool; acct = "$($newRoot.Label)"; local = $true; why = $bad }; Write-Warning $bad; return }
-            if (-not $WhatIfPreference) { Add-CcrLocalWaits $newTool $newRoot.Path }
+            $judge = Initialize-CcrLocalJudge $newTool $newRoot $newModel
+            if (-not $WhatIfPreference) { Add-CcrLocalWaits $newTool $newRoot.Path -AutoMode:([bool]$judge) }
             $newArgs += @(Get-CcrLocalArgs $newTool $newRoot.Path $newModel $newRoot.OllamaUrl)
-            $newVars = Get-CcrLocalEnv $newTool $newModel
+            $newVars = Get-CcrLocalEnv $newTool $newModel $judge
             if (Test-CcrSyncedPath $dir) {
                 Write-Host "ccr: $dir is inside a synced folder - the files the agent writes there sync too (the conversation itself stays on this PC)." -ForegroundColor Yellow
                 if (-not $WhatIfPreference) { Start-Sleep -Seconds 3 }
@@ -8134,7 +8318,7 @@ function Resume-CcSessions {
             Set-CcrLocalLastModel $newTool $newRoot.Label $newModel
         }
         $nd = [ordered]@{ tool = $newTool; acct = "$($newRoot.Label)" }
-        if ($newRoot -and $newRoot.Local) { $nd.local = $true; $nd.model = $newModel }
+        if ($newRoot -and $newRoot.Local) { $nd.local = $true; $nd.model = $newModel; $nd.judge = $judge }
         else { $nd.name = $newName; $nd.cwd = $dir; $nd.cmd = "$(Get-CcrRootPrefix $newTool $newRoot.Path 'pwsh' $newVars)$(Join-CcrArgv (@($newTool) + $newArgs) 'pwsh')" }
         $nd.dry = [bool]$WhatIfPreference
         Write-CcrLog launch new $nd
@@ -8248,9 +8432,10 @@ function Resume-CcSessions {
                 Write-Host "ccr: '$($s.Title)' moves from '$($own.Label)' (Ollama on $(Get-CcrOllamaPlace $own.OllamaUrl)) to '$($moveTo.Label)' (Ollama on $(Get-CcrOllamaPlace $moveTo.OllamaUrl)): from its next turn the whole conversation is sent to $($moveTo.OllamaUrl)." -ForegroundColor Yellow
                 if (-not $WhatIfPreference -and (Read-Host 'Move it? [y/N]') -notmatch '^\s*(y|yes)\s*$') { Write-Host "ccr: '$($s.Title)' not moved, not opened."; Write-CcrLog launch skip -Session $s -Data @{ why = "the move to $($moveTo.Label) was declined" }; continue }
             }
-            if (-not $WhatIfPreference) { Add-CcrLocalWaits $s.Tool $lroot.Path }
+            $judge = Initialize-CcrLocalJudge $s.Tool $lroot $lm
+            if (-not $WhatIfPreference) { Add-CcrLocalWaits $s.Tool $lroot.Path -AutoMode:([bool]$judge) }
             $argv += @(Get-CcrLocalArgs $s.Tool $lroot.Path $lm $lroot.OllamaUrl)
-            $vars = Get-CcrLocalEnv $s.Tool $lm
+            $vars = Get-CcrLocalEnv $s.Tool $lm $judge
         }
         else { $argv += @(Get-CcrOverrideArgs $s.Tool $lm $le) }
         $cmd = Join-CcrArgv $argv 'pwsh'

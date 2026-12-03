@@ -40,7 +40,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.104"
+VERSION = "0.105"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -698,14 +698,27 @@ def open_folder(d):
 
 
 def settings_page(dry: bool):
-    """Ctrl-S in the picker, or --settings: one row per setting of SETTINGS
-    (its explanation in the preview); Enter changes the highlighted one,
-    Ctrl-O opens the folder of the log, Esc goes back."""
+    """Ctrl-S in the picker, or --settings: one row per setting of SETTINGS,
+    then one "Auto mode" row per local claude account (its judge, v0.105),
+    each one's explanation in the preview; Enter changes the highlighted one
+    (a judge row: the model chooser), Ctrl-O opens the folder of the log,
+    Esc goes back."""
     while True:
+        judges = [r for r in get_roots("claude") if r.local]
+        names = [st["name"] for st in SETTINGS] + [f"Auto mode '{r.label}'" for r in judges]
+        pad = max([16] + [len(n) for n in names])
         rows = []
         for st in SETTINGS:
             val = f"{GREEN}on{RESET} " if get_setting(st["key"]) else "off"
-            rows.append(f"{st['key']}\t  {st['name']:<16} {val}\t{st['text']}")
+            rows.append(f"{st['key']}\t  {st['name']:<{pad}} {val}\t{st['text']}")
+        for r in judges:
+            b = local_judge_base(r.label)
+            what = f"{judge_name(b)}, made from {b}" if b else "none: no auto mode, as before"
+            name = f"Auto mode '{r.label}'"
+            # The preview is printf '%b': \\n is a line break there.
+            rows.append(f"judge:{r.label}\t  {name:<{pad}} {GREEN + b + RESET if b else 'off'}\t"
+                        f"judge   {what}\\nOllama  on {ollama_place(r.ollama_url or OLLAMA_URL)}   tested: gemma4:26b; "
+                        f"smaller judges let dangerous commands through\\n\\n{JUDGE_TEXT}")
         head = [hint(("Enter", "change"), ("Ctrl-O", "open the log folder"), ("Esc", "back"),
                      tail="saved in ccr.json: every computer that syncs it has the same ones"),
                 f"{DIM}log file   {fmt_cwd(str(log_file()), 70)}  ·  one file per computer and day, kept {LOG_DAYS} "
@@ -724,6 +737,25 @@ def settings_page(dry: bool):
                 pause("(Enter to continue)")
             else:
                 open_folder(d)
+            continue
+        if ids[0].startswith("judge:"):
+            label = ids[0][len("judge:"):]
+            b = local_judge_base(label)
+            pick = choose_ollama_model("claude", label, f"{BOLD}judge for auto mode in the local claude account "
+                                       f"'{label}'{RESET}", current=b, dry=dry, for_judge=True)
+            if pick is None or pick == b:
+                continue
+            if dry:
+                print(f"{YELLOW}dry-run: would set the judge of '{label}' to {pick or 'off'} in ccr.json.{RESET}")
+                pause("(Enter to continue)")
+                continue
+            try:
+                set_local_judge_base(label, pick)
+            except Exception as e:
+                print(f"{RED}{e}{RESET}")
+                pause("(Enter to continue)")
+                continue
+            log("settings", "set", {"key": "claudeLocalJudges", "acct": label, "value": pick})
             continue
         st = next((x for x in SETTINGS if x["key"] == ids[0]), None)
         if not st:
@@ -1144,12 +1176,15 @@ def local_pin_problem(tool: str, d: str, url: str = OLLAMA_URL) -> str:
     return ""
 
 
-def add_local_waits(tool: str, d: str):
+def add_local_waits(tool: str, d: str, auto_mode: bool = False):
     """Add the long waits above to a local account's files where they are
     missing, and in claude's env and permissions any key a newer ccr pins
     (an account made by an older one lacks it). A value already there is
-    never changed. A file it cannot read or parse is left as it is (written
-    back, it would lose what it holds); the check before a start reports it."""
+    never changed, but for auto_mode (a judge is ready for this start,
+    v0.105): then disableAutoMode is taken out instead, and the next start
+    without a judge puts it back. A file it cannot read or parse is left as
+    it is (written back, it would lose what it holds); the check before a
+    start reports it."""
     if tool == "claude":
         sj = Path(d) / "settings.json"
         try:
@@ -1161,10 +1196,13 @@ def add_local_waits(tool: str, d: str):
         want = {**LOCAL_CLAUDE_ENV, **LOCAL_CLAUDE_WAIT_ENV}
         miss = [k for k in want if k not in cfg["env"]]
         perm = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
-        miss_perm = [k for k in LOCAL_CLAUDE_PERMS if k not in perm]
-        if miss or miss_perm:
+        miss_perm = [k for k in LOCAL_CLAUDE_PERMS if not (auto_mode and k == "disableAutoMode") and k not in perm]
+        drop = auto_mode and "disableAutoMode" in perm
+        if miss or miss_perm or drop:
             cfg["env"].update({k: want[k] for k in miss})
             perm.update({k: LOCAL_CLAUDE_PERMS[k] for k in miss_perm})
+            if drop:
+                perm.pop("disableAutoMode", None)
             cfg["permissions"] = perm
             sj.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         return
@@ -1301,14 +1339,204 @@ def local_args(tool: str, root_path: str, model: str, url: str = OLLAMA_URL) -> 
             "-c", "web_search=disabled", "-c", "approvals_reviewer=user", "--disable", "plugins", "--disable", "apps"]
 
 
-def local_env(tool: str, model: str) -> dict:
+def local_env(tool: str, model: str, judge: str = "") -> dict:
     """...and with this environment besides the account's dir: claude's
     model tiers all set to the model, so subagents and its small background
-    calls run it too (Ollama has nothing else to answer them with)."""
+    calls run it too (Ollama has nothing else to answer them with). With a
+    judge ready (init_local_judge), auto mode's classifier runs on the judge."""
     if tool != "claude":
         return {}
-    return {k: model for k in ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                               "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")}
+    e = {k: model for k in ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                            "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")}
+    if judge:
+        e["CLAUDE_CODE_AUTO_MODE_MODEL"] = judge
+    return e
+
+
+# Auto mode in a local claude account (v0.105): its classifier runs on a
+# second, smaller model of the same Ollama - the judge - never on the
+# conversation's model, which is too slow for it (v0.96, above). ccr.json
+# "claudeLocalJudges": { "<label>": "<model>" } names the model a judge is
+# made from (Ctrl-S). Before a start ccr makes the judge (update_judge),
+# loads the conversation's model and then the judge into that Ollama, and
+# checks that both stayed loaded; only then does the start get auto mode:
+# CLAUDE_CODE_AUTO_MODE_MODEL in its environment, disableAutoMode taken out
+# of settings.json. It still starts in accept edits; auto is one Shift-Tab
+# away. Anything wrong: a yellow line, and the start goes on without auto
+# mode, as before. Codex: not done yet (whether its auto review can run on a
+# model of its own is not researched; it keeps approvals_reviewer=user).
+# What was measured: docs/local-auto-mode.md.
+JUDGE_CTX = 65536
+JUDGE_TAG = "ccr-judge"
+# Parsers that serve the same weights without thinking. Ollama turns thinking
+# on when a request says nothing and the model's parser can think, and Claude
+# Code says nothing to a model it does not know: a thinking judge spends the
+# classifier's 64-token first stage thinking and never answers it.
+JUDGE_NO_THINK = {"gemma4": "gemma4-no-thinking"}
+JUDGE_TEXT = ("Auto mode for this local claude account. Its classifier runs on a second, smaller model of the same "
+              "Ollama - the judge - never on the conversation's model, which is too slow for it. Before every start "
+              "ccr makes the judge from the model chosen here (<model>-ccr-judge: 64K context, all its layers on the "
+              "GPU, thinking off where Ollama allows it), loads the conversation's model and then the judge, and "
+              "allows auto mode only when both stay loaded. It still starts in accept edits: auto is one Shift+Tab "
+              "away. The first check of a session reads the classifier's rules cold, about 45 s on a laptop GPU "
+              "(claude allows 60). A judge is a convenience, not a guarantee: leave it off for work under an NDA.")
+
+
+def local_judge_base(label: str) -> str:
+    j = (load_config() or {}).get("claudeLocalJudges")
+    return str(j.get(label) or "").strip() if isinstance(j, dict) else ""
+
+
+def set_local_judge_base(label: str, model: str):
+    """Into ccr.json; '' takes the account's judge out."""
+    cfg = load_config() or {}
+    j = cfg.get("claudeLocalJudges") if isinstance(cfg.get("claudeLocalJudges"), dict) else {}
+    if model:
+        j[label] = model
+    else:
+        j.pop(label, None)
+    cfg["claudeLocalJudges"] = j
+    save_config(cfg)
+
+
+def judge_name(base: str) -> str:
+    """The judge made from a model: the last part of its name, its tag and
+    -ccr-judge, lowercase (gemma4:26b -> gemma4:26b-ccr-judge)."""
+    name, _, tag = base.partition(":")
+    return f"{name.split('/')[-1]}:{tag or 'latest'}-{JUDGE_TAG}".lower()
+
+
+def is_judge_name(name: str) -> bool:
+    return name.endswith(f"-{JUDGE_TAG}")
+
+
+def ollama_full_name(name: str) -> str:
+    """A model name with its tag (Ollama's names: lfm2.5 is lfm2.5:latest)."""
+    return name if ":" in name else f"{name}:latest"
+
+
+def update_judge(url: str, base: str, judge: str) -> dict:
+    """Make the judge from its model in the Ollama at url, unless it is made
+    that way already: a context of JUDGE_CTX, num_gpu = the model's layer
+    count, and the no-thinking parser where there is one. num_gpu: on an
+    integrated GPU (Strix Halo) Ollama 0.40 refuses a second model larger
+    than the host's free RAM and unloads the first, though the GPU's memory
+    is set apart from that RAM (ollama/ollama#16719); an explicit num_gpu
+    below the layer count + 1 skips that check, and only the output layer
+    runs on the CPU."""
+    r = {"why": "", "thinks": False, "made": False, "parser": "", "layers": 0}
+    try:
+        b = _ollama("/api/show", {"model": base}, 15, url)
+    except Exception as e:
+        r["why"] = f"Ollama does not describe the judge's model '{base}' ({e})"
+        return r
+    mi = b.get("model_info") or {}
+    arch = str(mi.get("general.architecture") or "")
+    try:
+        r["layers"] = int(mi.get(f"{arch}.block_count") or 0) if arch else 0
+    except (TypeError, ValueError):
+        r["layers"] = 0
+    if r["layers"] <= 0:
+        r["why"] = f"Ollama does not say how many layers '{base}' has"
+        return r
+    r["parser"] = JUDGE_NO_THINK.get(str(b.get("parser") or ""), str(b.get("parser") or ""))
+    try:
+        have = _ollama("/api/show", {"model": judge}, 15, url)
+    except Exception:
+        have = None
+    p = str((have or {}).get("parameters") or "")
+    if (not have or str(have.get("parser") or "") != r["parser"]
+            or not re.search(rf"(?m)^num_ctx\s+{JUDGE_CTX}\s*$", p)
+            or not re.search(rf"(?m)^num_gpu\s+{r['layers']}\s*$", p)):
+        body = {"model": judge, "from": base, "parameters": {"num_ctx": JUDGE_CTX, "num_gpu": r["layers"]},
+                "stream": False}
+        if r["parser"]:
+            body["parser"] = r["parser"]
+        try:
+            _ollama("/api/create", body, 300, url)
+        except Exception as e:
+            r["why"] = f"Ollama could not make the judge {judge} from '{base}' ({e})"
+            return r
+        r["made"] = True
+        try:
+            have = _ollama("/api/show", {"model": judge}, 15, url)
+        except Exception:
+            have = None
+    # Thinks: its parser can think and nothing says it starts off.
+    th = (have or {}).get("thinking")
+    r["thinks"] = bool(have and "thinking" in (have.get("capabilities") or [])
+                       and not (isinstance(th, dict) and th.get("default") is False))
+    return r
+
+
+_JUDGE_READY = {}
+
+
+def init_local_judge(tool: str, root, model: str, dry: bool = False) -> str:
+    """Before a start of a local claude account with this model: the judge's
+    name when the start may have auto mode, '' when not (why: in yellow and
+    in the log). Once per run per Ollama, model and judge (several rows of
+    one account). dry: checks what it can without changing Ollama."""
+    if tool != "claude" or not root or not root.local or not model:
+        return ""
+    base = local_judge_base(root.label)
+    if not base:
+        return ""
+    url = root.ollama_url or OLLAMA_URL
+    judge = judge_name(base)
+    key = f"{url}|{model}|{judge}"
+    if key in _JUDGE_READY:
+        return _JUDGE_READY[key]
+    t0 = time.monotonic()
+    models = [ollama_full_name(m) for m in ollama_state(url=url)["models"]]
+    why = (f"the judge's model '{base}' is an Ollama cloud model" if cloud_model(base)
+           else f"the judge's model '{base}' is not installed in Ollama on {ollama_place(url)} - ollama pull {base} "
+                "there, or Ctrl-S picks another one" if ollama_full_name(base) not in models
+           else f"the judge's model '{base}' is the conversation's model too - Ctrl-S picks a smaller one"
+           if ollama_full_name(base) == ollama_full_name(model) else "")
+    thinks = False
+    if not why and dry:
+        print(f"dry-run: would make the judge {judge} from {base}, load {model} and then {judge} into Ollama on "
+              f"{ollama_place(url)}, and allow auto mode.")
+    elif not why:
+        u = update_judge(url, base, judge)
+        why, thinks = u["why"], u["thinks"]
+        if u["made"]:
+            log("local", "judge-made", {"acct": root.label, "base": base, "judge": judge, "parser": u["parser"],
+                                        "layers": u["layers"]})
+        if not why:
+            # The conversation's model first: loaded after the judge, Ollama's
+            # check above would unload the judge to make room.
+            print(f"{DIM}ccr: loading {model}, then the judge {judge}, into Ollama for auto mode...{RESET}")
+            for m in (model, judge):
+                try:
+                    _ollama("/api/generate", {"model": m}, 900, url)
+                except Exception as e:
+                    why = f"Ollama could not load {m} ({e})"
+                    break
+        if not why:
+            loaded = []
+            try:
+                loaded = [ollama_full_name(str(x.get("name"))) for x in _ollama("/api/ps", timeout=10, url=url)
+                          .get("models") or [] if x]
+            except Exception as e:
+                log("local", "judge-ps-failed", {"acct": root.label}, err=e)
+            gone = [m for m in (model, judge) if ollama_full_name(m) not in loaded]
+            if gone:
+                why = (f"{' and '.join(gone)} did not stay loaded next to the other model - they do not fit together "
+                       "in that Ollama")
+    res = "" if why else judge
+    log("local", "judge", {"tool": tool, "acct": root.label, "model": model, "judge": judge, "thinks": thinks,
+                           "result": why or "ok", "s": round(time.monotonic() - t0, 1), "dry": dry})
+    if why:
+        print(f"{YELLOW}ccr: no auto mode this time - {why}.{RESET}")
+        if not dry:
+            time.sleep(3)
+    elif thinks:
+        print(f"{YELLOW}ccr: the judge {judge} thinks before it answers (Ollama has no switch for it here): every "
+              f"check takes the classifier's slower second stage.{RESET}")
+    _JUDGE_READY[key] = res
+    return res
 
 
 def _model_line(tool: str, line: str) -> bool:
@@ -5009,12 +5237,14 @@ def launch_key(s) -> str:
 
 
 def choose_ollama_model(tool: str, label: str, title: str, back: str = "back", none_note: str = None,
-                        current: str = "", dry: bool = False):
+                        current: str = "", dry: bool = False, for_judge: bool = False):
     """The models installed in the account's Ollama, cloud ones left out,
     as an fzf menu, the one picked last time first. With none_note a first
     row keeps the conversation's own model (''). After a check of the
     account and Ollama: a notice instead when something is wrong. Returns
-    the model, '' or None on Esc."""
+    the model, '' or None on Esc. for_judge (Ctrl-S, v0.105): the model a
+    judge is made from - an "off" row first (''), judges themselves left
+    out, current the one set now."""
     root = next((r for r in get_roots(tool) if r.local and r.label == label), None)
     bad = local_problem(tool, root, "", refresh=True, repair=not dry) if root else f"ccr: no local {tool} account '{label}'"
     if bad:
@@ -5028,12 +5258,19 @@ def choose_ollama_model(tool: str, label: str, title: str, back: str = "back", n
         print(f"ccr: Ollama on {place} has no local model - ollama pull <model> there", file=sys.stderr)
         pause()
         return None
-    current = current or local_last_model(tool, label)
+    if for_judge:
+        models = [m for m in models if not is_judge_name(m)]
+    else:
+        current = current or local_last_model(tool, label)
     if current in models:
         models = [current] + [m for m in models if m != current]
     rows = [f"0\t{'(no override)':<26}{DIM}{none_note}{RESET}"] if none_note else []
-    rows += [f"{i}\t{m:<26}{DIM}{'last used' if m == current else 'Ollama on ' + place}{RESET}"
+    rows += [f"{i}\t{m:<26}{DIM}{('now' if for_judge else 'last used') if m == current else 'Ollama on ' + place}{RESET}"
              for i, m in enumerate(models, 1)]
+    if for_judge:
+        # fzf starts on the first row: the judge set now, else "off".
+        off = f"0\t{'off':<26}{DIM}no auto mode: starts in accept edits, as before{' (now)' if not current else ''}{RESET}"
+        rows = rows + [off] if current in models else [off] + rows
     res = run_fzf(rows, title + "\n" + hint(("Enter", "choose"), ("Esc", back), tail="model"),
                   multi=False, preview=False, prompt=f"{tool} model> ")
     if not res or not res[1]:
@@ -5214,10 +5451,11 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
                         print(f"ccr: '{s.title}' not moved, not opened.")
                         log("launch", "skip", {"why": f"the move to {move_to.label} was declined"}, s=s)
                         continue
+            judge = init_local_judge(s.tool, lroot, model, dry)
             if not dry:
-                add_local_waits(s.tool, lroot.path)
+                add_local_waits(s.tool, lroot.path, auto_mode=bool(judge))
             argv = resume_argv(s, local=True) + local_args(s.tool, lroot.path, model, lroot.ollama_url or OLLAMA_URL)
-            extra = local_env(s.tool, model)
+            extra = local_env(s.tool, model, judge)
         launch_list.append({"s": s, "cwd": cwd, "argv": argv, "root_path": root_path, "move_to": move_to, "env": extra,
                             "model": model if s.local else s.model_override})
     if not app_list and not launch_list:
@@ -5565,10 +5803,11 @@ def _new_in_folder(folder: str, sessions: list, initial_name: str, dry: bool, ct
             log("launch", "new-failed", {"tool": tool, "acct": root.label, "local": True, "why": bad})
             print(bad, file=sys.stderr)
             return False
+        judge = init_local_judge(tool, root, model, dry)
         if not dry:
-            add_local_waits(tool, rp)
+            add_local_waits(tool, rp, auto_mode=bool(judge))
         argv += local_args(tool, rp, model, root.ollama_url or OLLAMA_URL)
-        extra = local_env(tool, model)
+        extra = local_env(tool, model, judge)
         if synced_path(folder):
             print(f"{YELLOW}ccr: {folder} is inside a synced folder - the files the agent writes there sync too "
                   f"(the conversation itself stays on this computer).{RESET}")
@@ -5577,7 +5816,7 @@ def _new_in_folder(folder: str, sessions: list, initial_name: str, dry: bool, ct
         set_local_last_model(tool, root.label, model, dry)
     nd = {"tool": tool, "acct": root.label if root else "", "dry": dry}
     if root and root.local:
-        nd.update(local=True, model=model)
+        nd.update(local=True, model=model, judge=judge)
     else:
         nd.update(name=name, cwd=folder, cmd=root_prefix(ctx, tool, rp, extra) + " ".join(shlex.quote(x) for x in argv))
     log("launch", "new", nd)

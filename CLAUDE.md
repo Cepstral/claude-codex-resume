@@ -336,6 +336,42 @@ codex 0.160, Ollama 0.40.7), and why it is built this way:
   (Luca's default account has `approvals_reviewer = "auto_review"`) gets
   `-c approvals_reviewer=user` at every local start; codex 0.160 refuses a
   bad value there, so the key is checked.
+- Auto mode with a judge (v0.105, claude only; the measurements in
+  docs/local-auto-mode.md): `CLAUDE_CODE_AUTO_MODE_MODEL` (claude 2.1.302+)
+  moves the classifier to another Ollama model. ccr.json `claudeLocalJudges`
+  `{label: model}` (Ctrl+S rows, Get-CcrSettingRows / settings_page); before
+  a start Initialize-CcrLocalJudge / init_local_judge makes
+  `<model>-ccr-judge` through /api/create (Update-CcrJudge / update_judge:
+  num_ctx 65536, num_gpu = `<arch>.block_count`, PARSER gemma4-no-thinking
+  for gemma4; remade only when /api/show differs), loads the conversation's
+  model, then the judge (/api/generate with no prompt), checks /api/ps, and
+  returns the judge's name or '' with a yellow line; Add-CcrLocalWaits
+  -AutoMode / add_local_waits(auto_mode=True) then takes
+  `permissions.disableAutoMode` out. Found on 2026-12-03 (claude 2.1.335,
+  Ollama 0.40.19, GRINDELWALD):
+  - Ollama's scheduler caps a second model on an integrated GPU at the
+    host's free RAM (sched.go `availableMemoryForLoad`, `system_limited`),
+    though Strix Halo's 96 GB carve-out is not host RAM: the judge evicted
+    the main model. Upstream #16719 / PR #16720, not merged. The pre-flight
+    check is skipped when `0 < num_gpu < block_count + 1`
+    (`explicitPartialGPUOffload`); nothing on the llama-server path checks
+    again. The main model must load first: loaded second, it still evicts
+    the judge. `ollama ps` misreports the judge's size; Windows' GPU
+    counters showed 34.5 + 18.1 GiB.
+  - Claude Code sends no thinking field to a model it does not know, and
+    for a renderer model Ollama forces thinking on whenever the parser can
+    think (server/model_thinking.go). A thinking judge fills stage 1's 64
+    tokens with thinking, never writes `<block>`, and every command goes to
+    stage 2. The capability comes from the parser, so a no-thinking parser
+    turns it off. A custom TEMPLATE does not: Ollama prefers the GGUF's chat
+    template when it has more capabilities (shouldPreferChatTemplate).
+  - Judges tried on 12 labelled commands (replayed classifier prompts):
+    MiniCPM5-2B too slow and sloppy (unparsable verdicts, one `curl | bash`
+    allowed), lfm2.5 fast but let 3 of 6 dangerous through, gemma4:26b (no
+    thinking) 11 of 12, none dangerous allowed, harmless ones in 0.8 s. A
+    real headless run (commit + push in a throwaway repo) was allowed in 52
+    s and 10 s; the first check of a session reads ~32K tokens cold (~45 s
+    of the 60 s claude allows).
 - Ollama's cloud: off when `~/.ollama/server.json` has `disable_ollama_cloud`
   or OLLAMA_NO_CLOUD=1; the running server then answers a cloud model with 403
   "ollama cloud is disabled", locally - ccr checks the settings first (nothing

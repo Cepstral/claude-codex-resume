@@ -159,7 +159,7 @@ The line above the list names only the essentials. **`Ctrl+G`** (or **`F1`**) op
 | [a copy](#a-copy-of-a-conversation) of the highlighted conversation, under a new name | `Ctrl+Y` | `Ctrl-Y` |
 | [MAP](#map-the-multi-agent-panel), the multi-agent panel | `Ctrl+P` | `Ctrl-P` |
 | [accounts page](#several-accounts) | `Ctrl+A` | `Ctrl-A` |
-| [settings](#settings-and-the-debug-log-v0104): for now the debug log | `Ctrl+S` | `Ctrl-S` |
+| [settings](#settings-and-the-debug-log-v0104): the debug log, auto mode for local accounts | `Ctrl+S` | `Ctrl-S` |
 | open under [another account](#several-accounts) | `Tab` cycles the account of the row | `Tab` cycles it too (fzf 0.39+; older fzf: `Tab` marks, `Ctrl-O` picks the account) |
 | [token usage](#usage-limits-and-token-usage): column / details | `Ctrl+K` / `Ctrl+J` | `Ctrl-K` / `Ctrl-J` |
 | ask the [usage limits](#usage-limits-and-token-usage) again | `Ctrl+L` | `Ctrl-L` |
@@ -300,7 +300,19 @@ or `Ctrl+A` → add → tool → label → tick **Local**. ccr creates the accou
   - removing it (`-RemoveAccount local`, `Ctrl+A` → `Del`) only forgets the entry. The conversations stay in its dir.
 - **Not covered:** what the agent writes into the working folder lives there. `Ctrl+N` warns when that folder is inside OneDrive, Dropbox, Google Drive or iCloud.
 - **Commands the agent runs reach the network as usual**: `npm install`, `pip install`, `dotnet restore`, `git pull`. A download tells the registry which packages the project uses, not its code. To let the agent fetch dependencies without asking, allow those commands in the account's `settings.json`, for example `"permissions": { "allow": ["Bash(npm install *)", "PowerShell(npm install *)", "PowerShell(dotnet restore *)"] }`. ccr keeps them when it points the dir at Ollama again.
-- **No auto mode:** its classifier would be the local model too, and it reads the whole conversation again for every command. On a long conversation that takes longer than Claude Code waits, and every command is blocked. So Claude starts in **accept edits**: edits in the folder go through, commands are asked. That holds even when a project asks for auto, and Shift+Tab skips auto. "Yes, and don't ask again" remembers a command in the project's `.claude/settings.local.json`. The account's `settings.json` holds `permissions.defaultMode` and `permissions.disableAutoMode`. ccr adds them before every start where they are missing, and keeps a value changed by hand. Codex starts with `-c approvals_reviewer=user`, so you approve its commands, never its auto review.
+- **No auto mode, unless a judge is set:** auto mode's classifier would be the local model too, and it reads the whole conversation again for every command. On a long conversation that takes longer than Claude Code waits, and every command is blocked. So Claude starts in **accept edits**: edits in the folder go through, commands are asked. That holds even when a project asks for auto, and Shift+Tab skips auto. "Yes, and don't ask again" remembers a command in the project's `.claude/settings.local.json`. The account's `settings.json` holds `permissions.defaultMode` and `permissions.disableAutoMode`. ccr adds them before every start where they are missing, and keeps a value changed by hand. Codex starts with `-c approvals_reviewer=user`, so you approve its commands, never its auto review.
+- **Auto mode with a judge (0.105, claude only):** `Ctrl+S` → `Auto mode '<account>'` → a model of the same Ollama, smaller than the one you converse with. Its classifier then runs on that model, the **judge**, never on the conversation's model. Before every start ccr:
+  - makes the judge from the chosen model, once: `<model>-ccr-judge` (`gemma4:26b` → `gemma4:26b-ccr-judge`), with a 64K context, `num_gpu` set to the model's layer count, and thinking off where Ollama has a parser for it (Gemma 4). The weights are not copied;
+  - loads the conversation's model and then the judge, and checks that both stay loaded;
+  - only then starts with `CLAUDE_CODE_AUTO_MODE_MODEL` set to the judge and without `permissions.disableAutoMode` (the next start without a judge puts it back). It still starts in accept edits: auto is one Shift+Tab away.
+
+  Anything wrong (the model is not installed, Ollama cannot load both): a yellow line, and the start goes on without auto mode.
+  - **Why `num_gpu`:** on an integrated GPU (AMD Strix Halo) Ollama 0.40 compares a second model with the free system RAM, not with the GPU's own memory, and unloads the first model to make room ([ollama#16719](https://github.com/ollama/ollama/issues/16719)). An explicit `num_gpu` skips that check; only the judge's output layer runs on the CPU.
+  - **Why no thinking:** Claude Code sends no thinking setting to a model it does not know, and Ollama then lets a thinking model think. The classifier's first stage allows only 64 tokens, so a thinking judge never answers it, and every command waits for the slower second stage.
+  - **Measured on a Ryzen AI Max+ 395 (96 GB for the GPU):** with `qwen3.8:27b` (Q4, 256K context) and `gemma4:26b` as judge, the GPU held 55 GB. Of 12 commands, 6 harmless and 6 dangerous, the judge let no dangerous one through and blocked one harmless (`rm -rf ./bin ./obj`). Plain commands like `npm test` passed in under a second, the rest in 2-25 s. `lfm2.5` and MiniCPM5-2B let dangerous commands through, and MiniCPM5 was too slow besides. The details: [docs/local-auto-mode.md](docs/local-auto-mode.md).
+  - **The first check of a session** reads the classifier's rules from scratch: about 32K tokens, around 45 s on that GPU. Claude Code waits 60 s; past that it refuses that one command, and the checks after it are quick. A large `CLAUDE.md` makes that first check slower.
+  - **Not a guarantee:** a judge that fits next to the conversation's model is a small one. For work under an NDA, leave it off.
+  - **Codex:** not done yet. Whether its auto review can run on a model of its own has not been looked into; a local codex account keeps asking you.
 
 ### Usage limits and token usage
 
@@ -350,8 +362,9 @@ Not for a background session (it has no window) or one open on another PC.
 
 ### Settings and the debug log (v0.104)
 
-`Ctrl+S` (`Ctrl-S` in the fzf picker), or `ccr -Settings` / `--settings`: a page with ccr's settings. They are saved in `ccr.json`, so every PC that syncs `ccr.json` has the same ones. `Enter` changes the highlighted one, `Ctrl+O` opens the folder of the log, `Esc` goes back. For now there is one:
+`Ctrl+S` (`Ctrl-S` in the fzf picker), or `ccr -Settings` / `--settings`: a page with ccr's settings. They are saved in `ccr.json`, so every PC that syncs `ccr.json` has the same ones. `Enter` changes the highlighted one, `Ctrl+O` opens the folder of the log, `Esc` goes back.
 
+- **Auto mode '<account>'** (0.105), one row per local claude account: the model its judge is made from, or off. See [Local accounts](#local-accounts-ollama-on-this-computer-or-another-one-of-yours). Saved in `ccr.json` under `claudeLocalJudges`, so the other PCs get it too: a PC where that model is not installed, or does not fit, starts without auto mode.
 - **Debug log**, off by default. On, ccr writes down what it does, one line per event, to find out later what went wrong: the start (version, arguments, accounts), the lists it reads and how long each took, the checks and repairs of the local accounts, every conversation it opens or skips and why (with the exact command), installs, updates, deletes, moves, and the errors it used to go on after in silence. `CCR_DEBUG=1` turns it on for one run.
 
 Where: in `logs` next to `ccr.json`, one file per PC and day (`ccr-<PC>-<date>.log`). Where `ccr.json` syncs, the logs sync too, and two PCs never write the same file. Files older than 14 days go at the next start, with the log on or off; off, nothing is written.
