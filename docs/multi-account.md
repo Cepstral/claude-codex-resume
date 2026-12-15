@@ -38,7 +38,7 @@ From then on `Ctrl+A` shows the account page:
 
 ```
 Accounts  C:\Users\me\OneDrive\.claude\pwsh\ccr.json
-↑↓ move · + add · L log in here · Del remove · S copy settings from default (claude: statusline, codex: config.toml) · X turn off · Esc back
+↑↓ move · + add · L log in (again) · Del remove · S copy settings from default (claude: statusline, codex: config.toml) · X turn off · Esc back
   (default)  claude  ~\OneDrive\.claude   me@gmail.com
   (default)  codex   ~\.codex             me@gmail.com
   work       claude  ~\.claude-work       me@company.com
@@ -62,6 +62,13 @@ files (`.claude.json` / `auth.json`), so the page opens instantly. `Enter` and `
   Until then ccr starts nothing under that account: a new conversation or a move to it stops
   with `not on this PC - <dir> does not exist` and the fix, `ccr -AddAccount <label> -Tool <tool>`
   (Codex refuses a `CODEX_HOME` that does not exist; Claude would start from an empty dir).
+- `L` on an account **already logged in here** - or on the default account, which `-AddAccount`
+  does not take - logs it in again (v0.108): ccr runs the tool's logout (`claude auth logout` /
+  `codex logout`) and then its login inside the dir, so you can sign in with the same login or
+  another one. Its conversations and settings stay. Refused while one of its conversations is
+  running on this PC: a running claude or codex refreshes its token and would write the old login
+  back. Until v0.107, `L` on such an account said it would run the login and then skipped it
+  ("no login needed").
 - `Del` removes the highlighted account: every session it holds **moves to the `default`
   account** of that tool and keeps working there; the dir and its login stay on disk, ccr just
   forgets them. Refused while one of its sessions is running.
@@ -260,7 +267,7 @@ Everything above exists in the Python version with the same `ccr.json` keys (fil
 | PowerShell                              | Python                                          |
 |-----------------------------------------|-------------------------------------------------|
 | `-Root work` · `-Accounts` · `-AddAccount work -CopySettings` · `-RemoveAccount work` · `-DisableAccounts` | `--root work` · `--accounts` · `--add-account work --copy-settings` · `--remove-account work` · `--disable-accounts` |
-| `Ctrl+A` account page: `+` add, `L` log in here, `Del` remove, `S` copy settings, `X` off | `Ctrl-A` account page: `+` and `X` are rows you pick with Enter, `Ctrl-L` logs in here, `Del` removes, `Ctrl-S` copies settings |
+| `Ctrl+A` account page: `+` add, `L` log in here or again (v0.108), `Del` remove, `S` copy settings, `X` off | `Ctrl-A` account page: `+` and `X` are rows you pick with Enter, `Ctrl-L` logs in here or again, `Del` removes, `Ctrl-S` copies settings |
 | `Tab` cycles the account a row opens under (per row; `Space` until v0.85) | the same with fzf 0.39 or later (v0.85: fzf reloads the list on Tab); an older fzf: `Tab` marks rows, `Ctrl-O` opens the marked rows under an entry chosen from a menu with the legend's numbering (one target for the whole selection) |
 | account column and legend in the picker | the same; the label is part of the fuzzy-searchable text |
 | `-WhatIf` lists the moves and the `$env:` prefixes | `--dry-run` lists the moves and the `CLAUDE_CONFIG_DIR='…'` / `CODEX_HOME='…'` prefixes |

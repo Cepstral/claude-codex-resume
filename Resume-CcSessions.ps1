@@ -22,7 +22,7 @@
 
 # Shown in the picker hint line; bump on every change so a stale function
 # loaded by an old tab is immediately recognizable.
-$script:CcrVersion = '0.107'
+$script:CcrVersion = '0.108'
 
 # Optional multi-account config: ccr.json next to this file (or the file named
 # by $env:CCR_CONFIG). Captured at load time - $PSScriptRoot is only set while
@@ -1608,7 +1608,7 @@ function Add-CcrAccount {
             $from = @(Get-CcrRoots -Tool $t | Where-Object Default)[0].Path
             try { Copy-CcrSettings $t $from $dir } catch { Write-Warning "$_" }
         }
-        $hasLogin = Test-Path -LiteralPath (Join-Path $dir $(if ($t -eq 'claude') { '.credentials.json' } else { 'auth.json' }))
+        $hasLogin = Test-CcrHasLogin $t $dir
         if ($reused -and $hasLogin) {
             $already = Get-CcrQuickIdentity -Tool $t -RootPath $dir
             $why = if ($known) { 'already configured and logged in' } else { 'existing dir, already logged in' }
@@ -1623,6 +1623,42 @@ function Add-CcrAccount {
         try { if ($t -eq 'claude') { & claude auth login } else { & codex login } }
         finally { [System.Environment]::SetEnvironmentVariable($var, $prev) }
     }
+    Write-Host ''
+    Show-CcrAccounts
+}
+
+# The credentials file the tool keeps in its dir.
+function Test-CcrHasLogin([string]$Tool, [string]$RootPath) {
+    Test-Path -LiteralPath (Join-Path $RootPath $(if ($Tool -eq 'claude') { '.credentials.json' } else { 'auth.json' }))
+}
+
+# Log an account in again, with the same login or another one (v0.108):
+# the tool's own logout, then its login, run inside the account's dir; the
+# default account too. Its conversations and settings stay. Refused while
+# one of its conversations runs on this PC: a running claude or codex
+# refreshes its token and would write the old login back over the new one.
+function Reset-CcrLogin {
+    param(
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)][ValidateSet('claude', 'codex')][string]$Tool
+    )
+    $root = @(Get-CcrRoots -Tool $Tool | Where-Object { -not $_.Local -and $_.Label -eq $Label })[0]
+    if (-not $root) { throw "ccr: no $Tool account '$Label' configured" }
+    $sessions = @(if ($Tool -eq 'claude') { Get-CcrClaudeSession -Root $root } else { Get-CcrCodexSession -Root $root })
+    $running = @($sessions | Where-Object Running)
+    if ($running.Count) { throw "ccr: $($running.Count) $Tool conversation(s) of '$Label' are running on this PC - close them first: a running $Tool would write the old login back" }
+    New-Item -ItemType Directory -Path $root.Path -Force | Out-Null
+    $was = Get-CcrQuickIdentity -Tool $Tool -RootPath $root.Path
+    $had = Test-CcrHasLogin $Tool $root.Path
+    Write-Host "ccr: $Tool account '$Label' -> $($root.Path)  - $(if ($had) { "logging out$(if ($was) { " $was" }), then " })starting the $Tool login flow in that dir" -ForegroundColor Yellow
+    $var = if ($Tool -eq 'claude') { 'CLAUDE_CONFIG_DIR' } else { 'CODEX_HOME' }
+    $prev = [System.Environment]::GetEnvironmentVariable($var)
+    [System.Environment]::SetEnvironmentVariable($var, $root.Path)
+    try {
+        if ($Tool -eq 'claude') { if ($had -or $was) { & claude auth logout }; & claude auth login }
+        else { if ($had) { & codex logout }; & codex login }
+    }
+    finally { [System.Environment]::SetEnvironmentVariable($var, $prev) }
     Write-Host ''
     Show-CcrAccounts
 }
@@ -3600,7 +3636,7 @@ function Show-CcrAccountPage {
     while ($true) {
         $lines = [System.Collections.Generic.List[string]]::new()
         $lines.Add("`e[1mAccounts`e[22m  `e[2m$($script:CcrConfigPath)`e[22m")
-        $lines.Add("`e[2m$([char]0x2191)$([char]0x2193) move $dot + add $dot L log in here $dot Del remove $dot S copy settings from default (claude: statusline, codex: config.toml) $dot X turn off $dot Esc back`e[22m")
+        $lines.Add("`e[2m$([char]0x2191)$([char]0x2193) move $dot + add $dot L log in (again) $dot Del remove $dot S copy settings from default (claude: statusline, codex: config.toml) $dot X turn off $dot Esc back`e[22m")
         for ($i = 0; $i -lt $rows.Count; $i++) {
             $r = $rows[$i]
             $toolColor = Get-CcrToolColor $r.Tool
@@ -3672,10 +3708,33 @@ function Show-CcrAccountPage {
                         if ($c.KeyChar -in 'y', 'Y') { return [pscustomobject]@{ Action = 'add-local'; Tool = $r.Tool; Label = $r.Label; Url = '' } }
                         continue
                     }
-                    $state = if (-not (Test-Path -LiteralPath $r.Path)) { 'does not exist on this PC yet' }
-                    elseif (Get-CcrQuickIdentity -Tool $r.Tool -RootPath $r.Path) { 'is already logged in here' }
-                    else { 'exists here but holds no login' }
                     $cmd = if ($r.Tool -eq 'claude') { 'claude auth login' } else { 'codex login' }
+                    $who = Get-CcrQuickIdentity -Tool $r.Tool -RootPath $r.Path
+                    if ($who -or $r.Default -or (Test-CcrHasLogin $r.Tool $r.Path)) {
+                        # Logged in already, or the default account (which
+                        # -AddAccount does not take): log in again, with the
+                        # same login or another one (v0.108). Until then L
+                        # promised a login here and -AddAccount skipped it.
+                        $out = if ($r.Tool -eq 'claude') { 'claude auth logout' } else { 'codex logout' }
+                        $had = $who -or (Test-CcrHasLogin $r.Tool $r.Path)
+                        $state = if ($who) { "is logged in here as $who" } elseif ($had) { 'holds a login' } else { 'holds no login' }
+                        $runs = if ($had) { "'$out' and then '$cmd'" } else { "'$cmd'" }
+                        Write-CcrScreen @(
+                            "`e[1mLog in again`e[22m",
+                            '',
+                            "    $($r.Tool) $dot `e[1m$($r.Label)`e[22m  $(Format-CcrCwd $r.Path 60)",
+                            '',
+                            "  The dir $state. ccr runs $runs",
+                            '  inside it: sign in with the same login or another one. Its conversations and',
+                            '  settings stay where they are. Refused while one of its conversations is',
+                            "  running on this PC: that $($r.Tool) would write the old login back.",
+                            '',
+                            "  `e[32m[y]`e[39m log in again    `e[2many other key: cancel`e[22m")
+                        $c = [Console]::ReadKey($true)
+                        if ($c.KeyChar -in 'y', 'Y') { return [pscustomobject]@{ Action = 'relogin'; Tool = $r.Tool; Label = $r.Label } }
+                        continue
+                    }
+                    $state = if (-not (Test-Path -LiteralPath $r.Path)) { 'does not exist on this PC yet' } else { 'exists here but holds no login' }
                     Write-CcrScreen @(
                         "`e[1mLog in on this PC`e[22m",
                         '',
@@ -7268,6 +7327,7 @@ function Select-CcrSession {
                             'add' { Add-CcrAccount -Label $act.Label -Tool $act.Tool -CopySettings:([bool]$act.CopySettings) }
                             'settings' { Copy-CcrSettings $act.Tool $act.From $act.To }
                             'login' { Add-CcrAccount -Label $act.Label -Tool $act.Tool }
+                            'relogin' { Reset-CcrLogin -Label $act.Label -Tool $act.Tool }
                             'add-local' { Add-CcrLocalAccount -Label $act.Label -Tool $act.Tool -Url "$($act.Url)" }
                             'remove' { Remove-CcrAccount -Label $act.Label -Tool $act.Tool }
                             'disable' { Disable-CcrMultiAccount }
@@ -7793,8 +7853,10 @@ function Resume-CcSessions {
         highlighted one, L logs this PC in to the highlighted account (an
         account added on another PC through a synced ccr.json shows "not
         on this PC" until then; ccr -AddAccount <label> does the same from
-        the command line), X turns multi-account mode off (every session
-        goes to the default account).
+        the command line); on an account already logged in here, the
+        default one included, L logs it in again (v0.108): the tool's
+        logout, then its login, with the same login or another one. X turns
+        multi-account mode off (every session goes to the default account).
         While multi-account mode is on, the picker's Tab cycles the
         account a row opens under: its own (green dot = plain open), then
         the others (a digit in the tool's colour, numbered as in the

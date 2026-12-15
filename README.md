@@ -250,7 +250,7 @@ From the command line the same is `ccr -AddAccount work -Tool claude` (`--add-ac
 - every conversation resumes under the account it belongs to — the dir its file lives in;
 - `Ctrl+N` asks which account a new conversation goes to;
 - **to move a conversation to another account**: press `Tab` on its row until it shows the target account's number in the table on top, then `Enter` (fzf older than 0.39: mark with `Tab`, press `Ctrl-O` and choose). In multi-account mode `Tab` steps through: none → its own account (green `●`) → each other account of its tool → none. ccr moves the conversation's files into that account's dir and resumes it there;
-- `Ctrl+A` lists the accounts and who is logged in where, and adds one, logs this PC in to an account added on another PC, copies the default's settings, removes one (its conversations move to `default`) or turns the mode off;
+- `Ctrl+A` lists the accounts and who is logged in where, and adds one, logs this PC in to an account added on another PC, logs an account in again (with another login, if you like: 0.108), copies the default's settings, removes one (its conversations move to `default`) or turns the mode off;
 - `-Root work` lists one account only; `-Accounts` shows who is logged in where.
 
 The account page, the keys of each side, the `ccr.json` format and what is shared between accounts: [docs/multi-account.md](docs/multi-account.md).

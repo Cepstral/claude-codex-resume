@@ -40,7 +40,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.107"
+VERSION = "0.108"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -1919,8 +1919,7 @@ def add_account(label: str, tool: str = "all", copy: bool = False):
                 copy_settings(t, def_path, d)
             except Exception as e:
                 print(str(e), file=sys.stderr)
-        has_login = (Path(d) / (".credentials.json" if t == "claude" else "auth.json")).exists()
-        if reused and has_login:
+        if reused and has_login(t, d):
             already = quick_identity(t, d)
             why = "already configured and logged in" if known else "existing dir, already logged in"
             print(f"{YELLOW}ccr: {t} account '{label}' -> {d}  - {why}"
@@ -1934,6 +1933,45 @@ def add_account(label: str, tool: str = "all", copy: bool = False):
             subprocess.run(argv, env=tool_env(t, d))
         except OSError as e:
             print(f"ccr: cannot start {argv[0]}: {e}", file=sys.stderr)
+    print()
+    show_accounts()
+
+
+def has_login(tool: str, path: str) -> bool:
+    """The credentials file the tool keeps in its dir (claude on macOS keeps
+    it in the Keychain instead: quick_identity covers that case)."""
+    return (Path(path) / (".credentials.json" if tool == "claude" else "auth.json")).exists()
+
+
+def relogin_account(label: str, tool: str):
+    """Log an account in again, with the same login or another one (v0.108):
+    the tool's own logout, then its login, run inside the account's dir; the
+    default account too. Its conversations and settings stay. Refused while
+    one of its conversations runs on this computer: a running claude or codex
+    refreshes its token and would write the old login back over the new one."""
+    root = next((r for r in get_roots(tool) if not r.local and r.label == label), None)
+    if not root:
+        raise RuntimeError(f"ccr: no {tool} account '{label}' configured")
+    sessions = claude_sessions(root) if tool == "claude" else codex_sessions(root)
+    running = [s for s in sessions if s.running]
+    if running:
+        raise RuntimeError(f"ccr: {len(running)} {tool} conversation(s) of '{label}' are running on this computer "
+                           f"- close them first: a running {tool} would write the old login back")
+    Path(root.path).mkdir(parents=True, exist_ok=True)
+    was, had = quick_identity(tool, root.path), has_login(tool, root.path)
+    print(f"{YELLOW}ccr: {tool} account '{label}' -> {root.path}  - "
+          f"{'logging out' + (' ' + was if was else '') + ', then ' if had or was else ''}"
+          f"starting the {tool} login flow in that dir{RESET}")
+    if tool == "claude":
+        steps = ([["claude", "auth", "logout"]] if had or was else []) + [["claude", "auth", "login"]]
+    else:
+        steps = ([["codex", "logout"]] if had else []) + [["codex", "login"]]
+    for argv in steps:
+        try:
+            subprocess.run(argv, env=tool_env(tool, root.path))
+        except OSError as e:
+            print(f"ccr: cannot start {argv[0]}: {e}", file=sys.stderr)
+            break
     print()
     show_accounts()
 
@@ -3912,7 +3950,7 @@ def account_page(ctx: Ctx, dry: bool):
     rows.append(f"add\t{GREEN}+ add an account{RESET}  {DIM}tool, label, then that tool's login{RESET}\tadd")
     rows.append(f"off\t{RED}X turn multi-account mode off{RESET}  {DIM}every session goes to the '{DEFAULT_LABEL}' account{RESET}\toff")
     header = (f"{BOLD}Accounts{RESET}  {DIM}{CONFIG_PATH}{RESET}\n"
-              + hint(("Enter", "choose"), ("Ctrl-L", "log in here"), ("Del", "remove"), ("Ctrl-S", "copy settings from default"),
+              + hint(("Enter", "choose"), ("Ctrl-L", "log in (again)"), ("Del", "remove"), ("Ctrl-S", "copy settings from default"),
                      ("Esc", "back"))
               + f"\n{DIM}A session always resumes under the account whose dir it lives in. "
               f"In the picker, Ctrl-O opens the marked rows under another account.{RESET}")
@@ -3965,11 +4003,28 @@ def account_page(ctx: Ctx, dry: bool):
             print(f"  its Ollama again (the same as {local_fix(t, r)}).\n")
             ans = ask(f"  {GREEN}[y]{RESET} set up    {DIM}anything else: cancel{RESET} > ")
             return {"action": "add-local", "tool": t, "label": r.label} if ans and ans.strip().lower() == "y" else None
+        cmd = "claude auth login" if t == "claude" else "codex login"
+        who = quick_identity(t, r.path)
+        if who or r.default or has_login(t, r.path):
+            # Logged in already, or the default account (which add_account
+            # does not take): log in again, with the same login or another
+            # one (v0.108). Until then Ctrl-L promised a login here and
+            # add_account skipped it.
+            out = "claude auth logout" if t == "claude" else "codex logout"
+            had = bool(who) or has_login(t, r.path)
+            state = f"is logged in here as {who}" if who else "holds a login" if had else "holds no login"
+            runs = f"'{out}' and then '{cmd}'" if had else f"'{cmd}'"
+            print(f"\n{BOLD}Log in again{RESET}\n")
+            print(f"    {t} · {BOLD}{r.label}{RESET}  {fmt_cwd(r.path, 60)}\n")
+            print(f"  The dir {state}. ccr runs {runs}")
+            print("  inside it: sign in with the same login or another one. Its conversations and")
+            print("  settings stay where they are. Refused while one of its conversations is")
+            print(f"  running on this computer: that {t} would write the old login back.\n")
+            ans = ask(f"  {GREEN}[y]{RESET} log in again    {DIM}anything else: cancel{RESET} > ")
+            return {"action": "relogin", "tool": t, "label": r.label} if ans and ans.strip().lower() == "y" else None
         # Log in on this PC: an account added elsewhere (synced ccr.json)
         # has no dir or no login here yet.
-        state = ("does not exist on this PC yet" if not os.path.isdir(r.path)
-                 else "is already logged in here" if quick_identity(t, r.path) else "exists here but holds no login")
-        cmd = "claude auth login" if t == "claude" else "codex login"
+        state = "does not exist on this PC yet" if not os.path.isdir(r.path) else "exists here but holds no login"
         print(f"\n{BOLD}Log in on this PC{RESET}\n")
         print(f"    {t} · {BOLD}{r.label}{RESET}  {fmt_cwd(r.path, 60)}\n")
         print(f"  The dir {state}. ccr creates it if needed and runs '{cmd}' inside it,")
@@ -4021,6 +4076,8 @@ def run_account_action(act: dict, dry: bool):
             copy_settings(act["tool"], act["from"], act["to"])
         elif act["action"] == "login":
             add_account(act["label"], act["tool"], False)
+        elif act["action"] == "relogin":
+            relogin_account(act["label"], act["tool"])
         elif act["action"] == "add-local":
             add_local_account(act["label"], act["tool"], act.get("url") or "")
         elif act["action"] == "remove":
