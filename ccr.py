@@ -40,7 +40,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.109"
+VERSION = "0.110"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -1136,11 +1136,20 @@ def ollama_state(refresh: bool = False, url: str = OLLAMA_URL) -> dict:
     switched on while the picker is open counts."""
     if url in _OLLAMA_STATES and not refresh:
         return _OLLAMA_STATES[url]
-    st = {"answers": False, "models": [], "cloud": ""}
+    # info: name -> what the model chooser shows next to it (v0.110), from the
+    # same answer: parameters, quantization and size on disk.
+    st = {"answers": False, "models": [], "cloud": "", "info": {}}
     try:
         tags = _ollama("/api/tags", timeout=3 if url == OLLAMA_URL else 5, url=url)
         st["answers"] = True
-        st["models"] = sorted(str(m.get("name")) for m in tags.get("models") or [] if m and not cloud_model(m))
+        local = [m for m in tags.get("models") or [] if m and not cloud_model(m)]
+        st["models"] = sorted(str(m.get("name")) for m in local)
+        for m in local:
+            d = m.get("details") or {}
+            size = m.get("size") or 0
+            st["info"][str(m.get("name"))] = {"params": str(d.get("parameter_size") or ""),
+                                              "quant": str(d.get("quantization_level") or ""),
+                                              "size": f"{size / 2**30:.1f} GB" if size else ""}
         st["cloud"] = ollama_cloud_problem(url)
     except Exception:
         pass
@@ -5377,7 +5386,8 @@ def choose_ollama_model(tool: str, label: str, title: str, back: str = "back", n
         return None
     url = root.ollama_url or OLLAMA_URL
     place = ollama_place(url)
-    models = ollama_state(url=url)["models"]
+    state = ollama_state(url=url)
+    models = state["models"]
     if not models:
         print(f"ccr: Ollama on {place} has no local model - ollama pull <model> there", file=sys.stderr)
         pause()
@@ -5388,13 +5398,27 @@ def choose_ollama_model(tool: str, label: str, title: str, back: str = "back", n
         current = current or local_last_model(tool, label)
     if current in models:
         models = [current] + [m for m in models if m != current]
-    rows = [f"0\t{'(no override)':<26}{DIM}{none_note}{RESET}"] if none_note else []
-    rows += [f"{i}\t{m:<26}{DIM}{('now' if for_judge else 'last used') if m == current else 'Ollama on ' + place}{RESET}"
+    # Columns (v0.110): name, parameters, quantization, size on disk.
+    info = state.get("info") or {}
+    name_w = min(64, max([len(m) for m in models] + [len("(no override)")]))
+    widths = {k: max([len((info.get(m) or {}).get(k, "")) for m in models] + [0]) for k in ("params", "quant", "size")}
+
+    def cols(m):
+        i = info.get(m)
+        if not i:
+            return ""
+        return f"{i['params']:>{widths['params']}}  {i['quant']:<{widths['quant']}}  {i['size']:>{widths['size']}}"
+
+    mark = "now" if for_judge else "last used"
+    rows = [f"0\t{'(no override)':<{name_w}}  {DIM}{none_note}{RESET}"] if none_note else []
+    rows += [f"{i}\t{m:<{name_w}}  {DIM}{cols(m)}{'  (' + mark + ')' if m == current else ''}{RESET}"
              for i, m in enumerate(models, 1)]
     if for_judge:
         # fzf starts on the first row: the judge set now, else "off".
-        off = f"0\t{'off':<26}{DIM}no auto mode: starts in accept edits, as before{' (now)' if not current else ''}{RESET}"
+        off = f"0\t{'off':<{name_w}}  {DIM}no auto mode: starts in accept edits, as before{' (now)' if not current else ''}{RESET}"
         rows = rows + [off] if current in models else [off] + rows
+    if "Ollama on" not in title:
+        title += f" {DIM}· Ollama on {place}{RESET}"
     res = run_fzf(rows, title + "\n" + hint(("Enter", "choose"), ("Esc", back), tail="model"),
                   multi=False, preview=False, prompt=f"{tool} model> ")
     if not res or not res[1]:

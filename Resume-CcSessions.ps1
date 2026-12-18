@@ -22,7 +22,7 @@
 
 # Shown in the picker hint line; bump on every change so a stale function
 # loaded by an old tab is immediately recognizable.
-$script:CcrVersion = '0.109'
+$script:CcrVersion = '0.110'
 
 # Optional multi-account config: ccr.json next to this file (or the file named
 # by $env:CCR_CONFIG). Captured at load time - $PSScriptRoot is only set while
@@ -581,11 +581,18 @@ function Get-CcrOllamaCloudProblem([string]$Url = $script:CcrOllamaUrl) {
 $script:CcrOllamaStates = @{}
 function Get-CcrOllamaState([string]$Url = $script:CcrOllamaUrl, [switch]$Refresh) {
     if ($script:CcrOllamaStates.ContainsKey($Url) -and -not $Refresh) { return $script:CcrOllamaStates[$Url] }
-    $st = [pscustomobject]@{ Answers = $false; Models = @(); Cloud = '' }
+    # Info: name -> what the model chooser shows next to it (v0.110), from the
+    # same answer: parameters, quantization and size on disk.
+    $st = [pscustomobject]@{ Answers = $false; Models = @(); Cloud = ''; Info = @{} }
     try {
         $tags = Invoke-RestMethod -Uri "$Url/api/tags" -TimeoutSec $(if ($Url -eq $script:CcrOllamaUrl) { 3 } else { 5 }) -NoProxy
         $st.Answers = $true
-        $st.Models = @($tags.models | Where-Object { $_ -and -not (Test-CcrCloudModel $_) } | ForEach-Object { "$($_.name)" } | Sort-Object)
+        $local = @($tags.models | Where-Object { $_ -and -not (Test-CcrCloudModel $_) })
+        $st.Models = @($local | ForEach-Object { "$($_.name)" } | Sort-Object)
+        foreach ($m in $local) {
+            $gb = if ($m.size) { [string]::Format([cultureinfo]::InvariantCulture, '{0:0.0} GB', $m.size / 1GB) } else { '' }
+            $st.Info["$($m.name)"] = [pscustomobject]@{ Params = "$($m.details.parameter_size)"; Quant = "$($m.details.quantization_level)"; Size = $gb }
+        }
         $st.Cloud = Get-CcrOllamaCloudProblem $Url
     }
     catch { }
@@ -3914,19 +3921,30 @@ function Select-CcrOllamaModel {
     $bad = Get-CcrLocalProblem $Tool $Root '' -Refresh
     if ($bad) { Show-CcrNotice $bad; return $null }
     $url = if ("$($Root.OllamaUrl)") { "$($Root.OllamaUrl)" } else { $script:CcrOllamaUrl }
-    $models = @((Get-CcrOllamaState $url).Models)
+    $state = Get-CcrOllamaState $url
+    $models = @($state.Models)
     if (-not $models.Count) { Show-CcrNotice "ccr: Ollama on $(Get-CcrOllamaPlace $url) has no local model - ollama pull <model> there"; return $null }
     if ($ForJudge) { $models = @('') + @($models | Where-Object { -not (Test-CcrJudgeName $_) }) }
     elseif (-not $Current) { $Current = Get-CcrLocalLastModel $Tool $Root.Label }
     $cursor = [Math]::Max(0, [array]::IndexOf($models, $Current))
     $title = if ($ForJudge) { "judge for auto mode in the local claude account '$($Root.Label)'" } else { "model for the local $Tool account '$($Root.Label)'" }
+    # Columns (v0.110): name, parameters, quantization, size on disk.
+    $nameW = [Math]::Min(64, (@($models | ForEach-Object { "$_".Length }) + 3 | Measure-Object -Maximum).Maximum)
+    $pW = (@($models | ForEach-Object { "$($state.Info["$_"].Params)".Length }) + 0 | Measure-Object -Maximum).Maximum
+    $qW = (@($models | ForEach-Object { "$($state.Info["$_"].Quant)".Length }) + 0 | Measure-Object -Maximum).Maximum
+    $sW = (@($models | ForEach-Object { "$($state.Info["$_"].Size)".Length }) + 0 | Measure-Object -Maximum).Maximum
     while ($true) {
         $sb = [System.Text.StringBuilder]::new()
         [void]$sb.Append("`e[H").Append("$title $([char]0x00B7) Ollama on $(Get-CcrOllamaPlace $url)").Append("`e[K`n")
         [void]$sb.Append("`e[2m$([char]0x2191)$([char]0x2193) move $([char]0x00B7) Enter choose $([char]0x00B7) Esc back`e[22m`e[K")
         for ($i = 0; $i -lt $models.Count; $i++) {
-            $row = if (-not $models[$i]) { "  off  `e[2mno auto mode: starts in accept edits, as before$(if (-not $Current) { ' (now)' })`e[22m" }
-            else { "  $($models[$i])$(if ($models[$i] -eq $Current) { "  `e[2m($(if ($ForJudge) { 'now' } else { 'last used' }))`e[22m" })" }
+            $m = $models[$i]
+            $row = if (-not $m) { "  off  `e[2mno auto mode: starts in accept edits, as before$(if (-not $Current) { ' (now)' })`e[22m" }
+            else {
+                $inf = $state.Info["$m"]
+                $cols = if ($inf) { "$("$($inf.Params)".PadLeft($pW))  $("$($inf.Quant)".PadRight($qW))  $("$($inf.Size)".PadLeft($sW))" } else { '' }
+                "  $($m.PadRight($nameW))  `e[2m$cols$(if ($m -eq $Current) { "  ($(if ($ForJudge) { 'now' } else { 'last used' }))" })`e[22m"
+            }
             if ($i -eq $cursor) { $row = "`e[7m$row`e[27m" }
             [void]$sb.Append("`n").Append($row).Append("`e[K")
         }
