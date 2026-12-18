@@ -40,7 +40,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.108"
+VERSION = "0.109"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -1339,18 +1339,76 @@ def local_args(tool: str, root_path: str, model: str, url: str = OLLAMA_URL) -> 
             "-c", "web_search=disabled", "-c", "approvals_reviewer=user", "--disable", "plugins", "--disable", "apps"]
 
 
-def local_env(tool: str, model: str, judge: str = "") -> dict:
+def local_env(tool: str, model: str, judge: str = "", window: int = 0) -> dict:
     """...and with this environment besides the account's dir: claude's
     model tiers all set to the model, so subagents and its small background
     calls run it too (Ollama has nothing else to answer them with). With a
-    judge ready (init_local_judge), auto mode's classifier runs on the judge."""
+    judge ready (init_local_judge), auto mode's classifier runs on the judge;
+    with the model's context known (local_window), claude summarizes the
+    conversation before it outgrows that context."""
     if tool != "claude":
         return {}
     e = {k: model for k in ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
                             "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")}
     if judge:
         e["CLAUDE_CODE_AUTO_MODE_MODEL"] = judge
+    if window > 0:
+        e["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(window)
     return e
+
+
+# Claude Code does not know a local model's context: it assumes a window of
+# 1M tokens ("doesn't recognize the model ... assumes a context window of 1m
+# tokens", claude 2.1.335) and so never summarizes the conversation in time,
+# while Ollama, past the context it gives the model, drops the start of the
+# conversation without a word. Before a start ccr reads that context from the
+# Ollama - the one the model is loaded with, so ccr loads it first, as the
+# start would anyway - and gives it to claude as CLAUDE_CODE_AUTO_COMPACT_WINDOW
+# (v0.109). Claude takes nothing under 100K there (a smaller value counts as
+# 100K): a smaller context gets a yellow line, and the window stays at 100K.
+# Once per run per Ollama and model. 0 = unknown: claude keeps its own guess.
+COMPACT_MIN = 100000
+_LOCAL_WINDOWS = {}
+
+
+def local_window(tool: str, root, model: str, dry: bool = False) -> int:
+    if tool != "claude" or not root or not root.local or not model:
+        return 0
+    url = root.ollama_url or OLLAMA_URL
+    full = ollama_full_name(model)
+    key = f"{url}|{full}"
+    if key in _LOCAL_WINDOWS:
+        return _LOCAL_WINDOWS[key]
+    if dry:
+        print(f"dry-run: would load {model} into Ollama on {ollama_place(url)}, read the context it got and give "
+              "that to claude as its compaction window.")
+        return 0
+
+    def find():
+        return next((x for x in _ollama("/api/ps", timeout=10, url=url).get("models") or []
+                     if x and ollama_full_name(str(x.get("name"))) == full), None)
+
+    ctx = 0
+    try:
+        m = find()
+        if not m:
+            print(f"{DIM}ccr: loading {model} into Ollama to read its context...{RESET}")
+            _ollama("/api/generate", {"model": model}, 900, url)
+            m = find()
+        if m:
+            ctx = int(m.get("context_length") or 0)
+    except Exception as e:
+        log("local", "window-failed", {"acct": root.label, "model": model}, err=e)
+    win = ctx if ctx >= COMPACT_MIN else COMPACT_MIN if ctx > 0 else 0
+    log("local", "window", {"acct": root.label, "model": model, "ctx": ctx, "window": win})
+    if 0 < ctx < COMPACT_MIN:
+        k = round(ctx / 1024)
+        print(f"{YELLOW}ccr: Ollama on {ollama_place(url)} gives {model} a context of {k}K, and claude summarizes the "
+              f"conversation no earlier than 100K: past {k}K Ollama drops its start without a word. Give the model at "
+              f"least 100K there (OLLAMA_CONTEXT_LENGTH, or the model's num_ctx).{RESET}")
+        time.sleep(3)
+    _LOCAL_WINDOWS[key] = win
+    return win
 
 
 # Auto mode in a local claude account (v0.105): its classifier runs on a
@@ -5521,7 +5579,7 @@ def launch(picked: list, new_window: bool, dry: bool, ctx: Ctx, terminal: bool =
             if not dry:
                 add_local_waits(s.tool, lroot.path, auto_mode=bool(judge))
             argv = resume_argv(s, local=True) + local_args(s.tool, lroot.path, model, lroot.ollama_url or OLLAMA_URL)
-            extra = local_env(s.tool, model, judge)
+            extra = local_env(s.tool, model, judge, local_window(s.tool, lroot, model, dry))
         launch_list.append({"s": s, "cwd": cwd, "argv": argv, "root_path": root_path, "move_to": move_to, "env": extra,
                             "model": model if s.local else s.model_override})
     if not app_list and not launch_list:
@@ -5873,7 +5931,7 @@ def _new_in_folder(folder: str, sessions: list, initial_name: str, dry: bool, ct
         if not dry:
             add_local_waits(tool, rp, auto_mode=bool(judge))
         argv += local_args(tool, rp, model, root.ollama_url or OLLAMA_URL)
-        extra = local_env(tool, model, judge)
+        extra = local_env(tool, model, judge, local_window(tool, root, model, dry))
         if synced_path(folder):
             print(f"{YELLOW}ccr: {folder} is inside a synced folder - the files the agent writes there sync too "
                   f"(the conversation itself stays on this computer).{RESET}")

@@ -22,7 +22,7 @@
 
 # Shown in the picker hint line; bump on every change so a stale function
 # loaded by an old tab is immediately recognizable.
-$script:CcrVersion = '0.108'
+$script:CcrVersion = '0.109'
 
 # Optional multi-account config: ccr.json next to this file (or the file named
 # by $env:CCR_CONFIG). Captured at load time - $PSScriptRoot is only set while
@@ -822,14 +822,62 @@ function Get-CcrLocalArgs([string]$Tool, [string]$RootPath, [string]$Model, [str
 # ...and with this environment besides the account's dir: claude's model
 # tiers all set to the model, so subagents and its small background calls run
 # it too (Ollama has nothing else to answer them with). With a judge ready
-# (Initialize-CcrLocalJudge), auto mode's classifier runs on the judge.
-function Get-CcrLocalEnv([string]$Tool, [string]$Model, [string]$Judge = '') {
+# (Initialize-CcrLocalJudge), auto mode's classifier runs on the judge; with
+# the model's context known (Get-CcrLocalWindow), claude summarizes the
+# conversation before it outgrows that context.
+function Get-CcrLocalEnv([string]$Tool, [string]$Model, [string]$Judge = '', [int]$Window = 0) {
     $e = [ordered]@{}
     if ($Tool -eq 'claude') {
         foreach ($k in 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL') { $e[$k] = $Model }
         if ($Judge) { $e['CLAUDE_CODE_AUTO_MODE_MODEL'] = $Judge }
+        if ($Window -gt 0) { $e['CLAUDE_CODE_AUTO_COMPACT_WINDOW'] = "$Window" }
     }
     $e
+}
+
+# Claude Code does not know a local model's context: it assumes a window of
+# 1M tokens ("doesn't recognize the model ... assumes a context window of 1m
+# tokens", claude 2.1.335) and so never summarizes the conversation in time,
+# while Ollama, past the context it gives the model, drops the start of the
+# conversation without a word. Before a start ccr reads that context from the
+# Ollama - the one the model is loaded with, so ccr loads it first, as the
+# start would anyway - and gives it to claude as CLAUDE_CODE_AUTO_COMPACT_WINDOW
+# (v0.109). Claude takes nothing under 100K there (a smaller value counts as
+# 100K): a smaller context gets a yellow line, and the window stays at 100K.
+# Once per run per Ollama and model. 0 = unknown: claude keeps its own guess.
+$script:CcrCompactMin = 100000
+$script:CcrLocalWindows = @{}
+function Get-CcrLocalWindow([string]$Tool, [object]$Root, [string]$Model) {
+    if ($Tool -ne 'claude' -or -not $Root -or -not $Root.Local -or -not $Model) { return 0 }
+    $url = if ("$($Root.OllamaUrl)") { "$($Root.OllamaUrl)" } else { $script:CcrOllamaUrl }
+    $full = Get-CcrOllamaFullName $Model
+    $key = "$url|$full"
+    if ($script:CcrLocalWindows.ContainsKey($key)) { return $script:CcrLocalWindows[$key] }
+    if ($WhatIfPreference) {
+        Write-Host "WhatIf: would load $Model into Ollama on $(Get-CcrOllamaPlace $url), read the context it got and give that to claude as its compaction window."
+        return 0
+    }
+    $find = { @((Invoke-CcrOllama $url '/api/ps' $null 10).models | Where-Object { $_ -and (Get-CcrOllamaFullName "$($_.name)") -eq $full })[0] }
+    $ctx = 0
+    try {
+        $m = & $find
+        if (-not $m) {
+            Write-Host "ccr: loading $Model into Ollama to read its context..." -ForegroundColor DarkGray
+            $null = Invoke-CcrOllama $url '/api/generate' @{ model = $Model } 900
+            $m = & $find
+        }
+        if ($m) { $ctx = [int]$m.context_length }
+    }
+    catch { Write-CcrLog local window-failed @{ acct = "$($Root.Label)"; model = $Model } -Err $_ }
+    $win = if ($ctx -ge $script:CcrCompactMin) { $ctx } elseif ($ctx -gt 0) { $script:CcrCompactMin } else { 0 }
+    Write-CcrLog local window @{ acct = "$($Root.Label)"; model = $Model; ctx = $ctx; window = $win }
+    if ($ctx -gt 0 -and $ctx -lt $script:CcrCompactMin) {
+        $k = [Math]::Round($ctx / 1024)
+        Write-Host "ccr: Ollama on $(Get-CcrOllamaPlace $url) gives $Model a context of ${k}K, and claude summarizes the conversation no earlier than 100K: past ${k}K Ollama drops its start without a word. Give the model at least 100K there (OLLAMA_CONTEXT_LENGTH, or the model's num_ctx)." -ForegroundColor Yellow
+        Start-Sleep -Seconds 3
+    }
+    $script:CcrLocalWindows[$key] = $win
+    $win
 }
 
 # Auto mode in a local claude account (v0.105): its classifier runs on a
@@ -8421,7 +8469,7 @@ function Resume-CcSessions {
             $judge = Initialize-CcrLocalJudge $newTool $newRoot $newModel
             if (-not $WhatIfPreference) { Add-CcrLocalWaits $newTool $newRoot.Path -AutoMode:([bool]$judge) }
             $newArgs += @(Get-CcrLocalArgs $newTool $newRoot.Path $newModel $newRoot.OllamaUrl)
-            $newVars = Get-CcrLocalEnv $newTool $newModel $judge
+            $newVars = Get-CcrLocalEnv $newTool $newModel $judge (Get-CcrLocalWindow $newTool $newRoot $newModel)
             if (Test-CcrSyncedPath $dir) {
                 Write-Host "ccr: $dir is inside a synced folder - the files the agent writes there sync too (the conversation itself stays on this PC)." -ForegroundColor Yellow
                 if (-not $WhatIfPreference) { Start-Sleep -Seconds 3 }
@@ -8546,7 +8594,7 @@ function Resume-CcSessions {
             $judge = Initialize-CcrLocalJudge $s.Tool $lroot $lm
             if (-not $WhatIfPreference) { Add-CcrLocalWaits $s.Tool $lroot.Path -AutoMode:([bool]$judge) }
             $argv += @(Get-CcrLocalArgs $s.Tool $lroot.Path $lm $lroot.OllamaUrl)
-            $vars = Get-CcrLocalEnv $s.Tool $lm $judge
+            $vars = Get-CcrLocalEnv $s.Tool $lm $judge (Get-CcrLocalWindow $s.Tool $lroot $lm)
         }
         else { $argv += @(Get-CcrOverrideArgs $s.Tool $lm $le) }
         $cmd = Join-CcrArgv $argv 'pwsh'
