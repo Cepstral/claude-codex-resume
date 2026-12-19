@@ -40,7 +40,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.111"
+VERSION = "0.112"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -3311,7 +3311,10 @@ def run_fzf(rows, header, query="", multi=True, expect=None, preview=True, promp
         args += ["--preview", "printf '%b\\n' {3}", "--preview-window=down,5,wrap"]
     if state is not None:
         args.append("--print-query")
-    p = subprocess.run(args, input="\n".join(rows) + "\n", text=True, stdout=subprocess.PIPE)
+    # fzf reads and writes UTF-8; Python's default on Windows is the ANSI
+    # code page, which has no ★ (v0.112) nor most emoji of a title.
+    p = subprocess.run(args, input="\n".join(rows) + "\n", text=True, stdout=subprocess.PIPE,
+                       encoding="utf-8", errors="replace")
     if p.returncode not in (0, 1):
         return None
     lines = p.stdout.splitlines()
@@ -5409,6 +5412,39 @@ def launch_key(s) -> str:
     return f"{s.tool}@{s.target_root or s.root}" if s.local else s.tool
 
 
+# Favorite models (v0.112), to keep the ones found to run best: per Ollama,
+# since that depends on the machine - this computer's Ollama under its name,
+# another computer's under its address. ccr.json "localModelFavorites":
+# { "<pc or address>": ["<model>", ...] }. Tab in the model chooser adds the
+# highlighted model or takes it out; favorites come first, with a star.
+def favorite_key(url: str) -> str:
+    return host_name(socket.gethostname()) if not url or url == OLLAMA_URL else url.rstrip("/").lower()
+
+
+def favorite_models(url: str) -> list:
+    f = (load_config() or {}).get("localModelFavorites")
+    v = f.get(favorite_key(url)) if isinstance(f, dict) else None
+    return [str(x) for x in v if x] if isinstance(v, list) else []
+
+
+def toggle_favorite_model(url: str, model: str) -> bool:
+    """True when the model is a favorite now."""
+    cfg = load_config() or {}
+    f = cfg.get("localModelFavorites") if isinstance(cfg.get("localModelFavorites"), dict) else {}
+    k = favorite_key(url)
+    cur = [str(x) for x in f.get(k) if x] if isinstance(f.get(k), list) else []
+    on = model not in cur
+    cur = cur + [model] if on else [x for x in cur if x != model]
+    if cur:
+        f[k] = cur
+    else:
+        f.pop(k, None)
+    cfg["localModelFavorites"] = f
+    save_config(cfg)
+    log("settings", "favorite", {"model": model, "on": on})
+    return on
+
+
 def choose_ollama_model(tool: str, label: str, title: str, back: str = "back", none_note: str = None,
                         current: str = "", dry: bool = False, for_judge: bool = False):
     """The models installed in the account's Ollama, cloud ones left out,
@@ -5436,12 +5472,11 @@ def choose_ollama_model(tool: str, label: str, title: str, back: str = "back", n
         models = [m for m in models if not is_judge_name(m)]
     else:
         current = current or local_last_model(tool, label)
-    if current in models:
-        models = [current] + [m for m in models if m != current]
+    every = list(models)
     # Columns (v0.110): name, parameters, quantization, size on disk.
     info = state.get("info") or {}
-    name_w = min(64, max([len(m) for m in models] + [len("(no override)")]))
-    widths = {k: max([len((info.get(m) or {}).get(k, "")) for m in models] + [0]) for k in ("params", "quant", "size")}
+    name_w = min(64, max([len(m) for m in every] + [len("(no override)")]))
+    widths = {k: max([len((info.get(m) or {}).get(k, "")) for m in every] + [0]) for k in ("params", "quant", "size")}
 
     def cols(m):
         i = info.get(m)
@@ -5450,21 +5485,41 @@ def choose_ollama_model(tool: str, label: str, title: str, back: str = "back", n
         return f"{i['params']:>{widths['params']}}  {i['quant']:<{widths['quant']}}  {i['size']:>{widths['size']}}"
 
     mark = "now" if for_judge else "last used"
-    rows = [f"0\t{'(no override)':<{name_w}}  {DIM}{none_note}{RESET}"] if none_note else []
-    rows += [f"{i}\t{m:<{name_w}}  {DIM}{cols(m)}{'  (' + mark + ')' if m == current else ''}{RESET}"
-             for i, m in enumerate(models, 1)]
-    if for_judge:
-        # fzf starts on the first row: the judge set now, else "off".
-        off = f"0\t{'off':<{name_w}}  {DIM}no auto mode: starts in accept edits, as before{' (now)' if not current else ''}{RESET}"
-        rows = rows + [off] if current in models else [off] + rows
     if "Ollama on" not in title:
         title += f" {DIM}· Ollama on {place}{RESET}"
-    res = run_fzf(rows, title + "\n" + hint(("Enter", "choose"), ("Esc", back), tail="model"),
-                  multi=False, preview=False, prompt=f"{tool} model> ")
-    if not res or not res[1]:
-        return None
-    i = int(res[1][0])
-    return models[i - 1] if i else ""
+    head = title + "\n" + hint(("Enter", "choose"), ("Tab", "favorite"), ("Esc", back), tail="model")
+    on_row = ""   # the model whose row fzf starts on after a Tab
+    while True:
+        # Favorites first (v0.112), the one picked last time (or the judge
+        # set now) on top of all, as fzf starts on the first row.
+        favs = favorite_models(url)
+        models = [m for m in every if m in favs] + [m for m in every if m not in favs]
+        if current in models:
+            models = [current] + [m for m in models if m != current]
+        star = lambda m: f"{YELLOW}★{RESET} " if m in favs else "  "
+        rows = [f"0\t  {'(no override)':<{name_w}}  {DIM}{none_note}{RESET}"] if none_note else []
+        rows += [f"{i}\t{star(m)}{m:<{name_w}}  {DIM}{cols(m)}{'  (' + mark + ')' if m == current else ''}{RESET}"
+                 for i, m in enumerate(models, 1)]
+        if for_judge:
+            # fzf starts on the first row: the judge set now, else "off".
+            off = f"0\t  {'off':<{name_w}}  {DIM}no auto mode: starts in accept edits, as before{' (now)' if not current else ''}{RESET}"
+            rows = rows + [off] if current in models else [off] + rows
+        pos = next((n for n, r in enumerate(rows, 1) if on_row and r.split("\t", 1)[0] != "0"
+                    and models[int(r.split("\t", 1)[0]) - 1] == on_row), 0)
+        binds = [f"load:pos({pos})"] if pos > 1 and fzf_version() >= (0, 36) else None
+        res = run_fzf(rows, head, multi=False, preview=False, prompt=f"{tool} model> ", expect=["tab"], binds=binds)
+        if not res or not res[1]:
+            return None
+        i = int(res[1][0])
+        if res[0] != "tab":
+            return models[i - 1] if i else ""
+        if i:
+            on_row = models[i - 1]
+            try:
+                toggle_favorite_model(url, on_row)
+            except RuntimeError as e:
+                print(e, file=sys.stderr)
+                pause()
 
 
 def resume_argv(s: Session, local: bool = False) -> list:

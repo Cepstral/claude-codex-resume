@@ -22,7 +22,7 @@
 
 # Shown in the picker hint line; bump on every change so a stale function
 # loaded by an old tab is immediately recognizable.
-$script:CcrVersion = '0.111'
+$script:CcrVersion = '0.112'
 
 # Optional multi-account config: ccr.json next to this file (or the file named
 # by $env:CCR_CONFIG). Captured at load time - $PSScriptRoot is only set while
@@ -3940,6 +3940,36 @@ function Select-CcrRoot {
     }
 }
 
+# Favorite models (v0.112), to keep the ones found to run best: per Ollama,
+# since that depends on the machine - this PC's Ollama under the PC's name,
+# another computer's under its address. ccr.json "localModelFavorites":
+# { "<pc or address>": ["<model>", ...] }. Tab in the model chooser adds the
+# highlighted model or takes it out; favorites come first, with a star.
+function Get-CcrFavoriteKey([string]$Url) {
+    if (-not $Url -or $Url -eq $script:CcrOllamaUrl) { Get-CcrHostName ([Environment]::MachineName) } else { $Url.TrimEnd('/').ToLowerInvariant() }
+}
+function Get-CcrFavoriteModels([string]$Url) {
+    $cfg = Get-CcrConfig; $k = Get-CcrFavoriteKey $Url
+    $f = if ($cfg -and $cfg.PSObject.Properties['localModelFavorites']) { $cfg.localModelFavorites }
+    if ($f -and $f.PSObject.Properties[$k]) { @($f.$k | ForEach-Object { "$_" } | Where-Object { $_ }) } else { @() }
+}
+# Returns $true when the model is a favorite now.
+function Switch-CcrFavoriteModel([string]$Url, [string]$Model) {
+    $cfg = Get-CcrConfig
+    if (-not $cfg) { $cfg = [pscustomobject]@{} }
+    $k = Get-CcrFavoriteKey $Url
+    $f = if ($cfg.PSObject.Properties['localModelFavorites'] -and $cfg.localModelFavorites) { $cfg.localModelFavorites } else { [pscustomobject]@{} }
+    $list = @(if ($f.PSObject.Properties[$k]) { @($f.$k | ForEach-Object { "$_" } | Where-Object { $_ }) })
+    $on = $Model -cnotin $list
+    $list = if ($on) { @($list + $Model) } else { @($list | Where-Object { $_ -cne $Model }) }
+    if ($list.Count) { $f | Add-Member -NotePropertyName $k -NotePropertyValue ([object[]]$list) -Force }
+    elseif ($f.PSObject.Properties[$k]) { $f.PSObject.Properties.Remove($k) }
+    $cfg | Add-Member -NotePropertyName localModelFavorites -NotePropertyValue $f -Force
+    Save-CcrConfig $cfg
+    Write-CcrLog settings favorite @{ model = $Model; on = $on }
+    $on
+}
+
 # Model chooser for a local account (Ollama only): the models installed in
 # its Ollama, cloud ones left out, the one picked last time first.
 # Checks the account and Ollama first (a notice instead when something is
@@ -3952,10 +3982,17 @@ function Select-CcrOllamaModel {
     if ($bad) { Show-CcrNotice $bad; return $null }
     $url = if ("$($Root.OllamaUrl)") { "$($Root.OllamaUrl)" } else { $script:CcrOllamaUrl }
     $state = Get-CcrOllamaState $url
-    $models = @($state.Models)
-    if (-not $models.Count) { Show-CcrNotice "ccr: Ollama on $(Get-CcrOllamaPlace $url) has no local model - ollama pull <model> there"; return $null }
-    if ($ForJudge) { $models = @('') + @($models | Where-Object { -not (Test-CcrJudgeName $_) }) }
+    $all = @($state.Models)
+    if (-not $all.Count) { Show-CcrNotice "ccr: Ollama on $(Get-CcrOllamaPlace $url) has no local model - ollama pull <model> there"; return $null }
+    if ($ForJudge) { $all = @($all | Where-Object { -not (Test-CcrJudgeName $_) }) }
     elseif (-not $Current) { $Current = Get-CcrLocalLastModel $Tool $Root.Label }
+    # Favorites first (v0.112), then the rest; the judge chooser's "off" row on top.
+    $order = {
+        $favs = @(Get-CcrFavoriteModels $url)
+        @(if ($ForJudge) { '' }) + @($all | Where-Object { $_ -cin $favs }) + @($all | Where-Object { $_ -cnotin $favs })
+    }
+    $favs = @(Get-CcrFavoriteModels $url)
+    $models = & $order
     $cursor = [Math]::Max(0, [array]::IndexOf($models, $Current))
     $title = if ($ForJudge) { "judge for auto mode in the local claude account '$($Root.Label)'" } else { "model for the local $Tool account '$($Root.Label)'" }
     # Columns (v0.110): name, parameters, quantization, size on disk.
@@ -3966,14 +4003,15 @@ function Select-CcrOllamaModel {
     while ($true) {
         $sb = [System.Text.StringBuilder]::new()
         [void]$sb.Append("`e[H").Append("$title $([char]0x00B7) Ollama on $(Get-CcrOllamaPlace $url)").Append("`e[K`n")
-        [void]$sb.Append("`e[2m$([char]0x2191)$([char]0x2193) move $([char]0x00B7) Enter choose $([char]0x00B7) Esc back`e[22m`e[K")
+        [void]$sb.Append("`e[2m$([char]0x2191)$([char]0x2193) move $([char]0x00B7) Enter choose $([char]0x00B7) Tab favorite $([char]0x00B7) Esc back`e[22m`e[K")
         for ($i = 0; $i -lt $models.Count; $i++) {
             $m = $models[$i]
             $row = if (-not $m) { "  off  `e[2mno auto mode: starts in accept edits, as before$(if (-not $Current) { ' (now)' })`e[22m" }
             else {
                 $inf = $state.Info["$m"]
                 $cols = if ($inf) { "$("$($inf.Params)".PadLeft($pW))  $("$($inf.Quant)".PadRight($qW))  $("$($inf.Size)".PadLeft($sW))" } else { '' }
-                "  $($m.PadRight($nameW))  `e[2m$cols$(if ($m -eq $Current) { "  ($(if ($ForJudge) { 'now' } else { 'last used' }))" })`e[22m"
+                $star = if ($m -cin $favs) { "`e[33m$([char]0x2605)`e[39m " } else { '  ' }
+                "$star$($m.PadRight($nameW))  `e[2m$cols$(if ($m -eq $Current) { "  ($(if ($ForJudge) { 'now' } else { 'last used' }))" })`e[22m"
             }
             if ($i -eq $cursor) { $row = "`e[7m$row`e[27m" }
             [void]$sb.Append("`n").Append($row).Append("`e[K")
@@ -3985,6 +4023,15 @@ function Select-CcrOllamaModel {
         switch ($k.Key) {
             'UpArrow' { if ($cursor -gt 0) { $cursor-- } }
             'DownArrow' { if ($cursor -lt $models.Count - 1) { $cursor++ } }
+            'Tab' {
+                $sel = $models[$cursor]
+                if ($sel) {
+                    try { $null = Switch-CcrFavoriteModel $url $sel } catch { Show-CcrNotice "$_" }
+                    $favs = @(Get-CcrFavoriteModels $url)
+                    $models = & $order
+                    $cursor = [Math]::Max(0, [array]::IndexOf($models, $sel))
+                }
+            }
             'Enter' { return $models[$cursor] }
             'Escape' { return $null }
         }
