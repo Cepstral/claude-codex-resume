@@ -40,7 +40,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.110"
+VERSION = "0.111"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -1185,15 +1185,50 @@ def local_pin_problem(tool: str, d: str, url: str = OLLAMA_URL) -> str:
     return ""
 
 
+# The CLAUDE.md files a local claude account skips (v0.111): the instructions
+# of this computer's cloud claude accounts. Claude Code reads an account's
+# CLAUDE.md as a project's .claude/CLAUDE.md whenever it runs below the folder
+# that holds the account's dir (for a default account in ~/.claude, in any
+# folder under the home folder). Those instructions are written for the cloud
+# model, and a local model would read them again with every request, out of a
+# far smaller context (in the case measured, 66K characters, ~14K tokens of a
+# 100K window, half the room left between compactions). claudeMdExcludes in the
+# account's settings.json skips them, and the account's rules/ with them.
+# Claude matches the file's real path in its real case (claude 2.1.335), so
+# each letter goes in as [xX] and the path matches however ccr.json spells
+# it; a dir reached through a link is matched only as written.
+def case_free_glob(path: str) -> str:
+    out = []
+    for ch in path.replace("\\", "/").rstrip("/"):
+        lo, up = ch.lower(), ch.upper()
+        if len(lo) == 1 and len(up) == 1 and lo != up:
+            out.append(f"[{lo}{up}]")
+        else:
+            out.append("?" if ch in "()[]{}!*?+@" else ch)
+    return "".join(out)
+
+
+def cloud_claude_md_globs() -> list:
+    out = []
+    for r in get_roots("claude"):
+        if r.local or not r.path:
+            continue
+        full = os.path.abspath(r.path)
+        for g in (case_free_glob(os.path.join(full, "CLAUDE.md")), case_free_glob(os.path.join(full, "rules")) + "/**"):
+            if g not in out:
+                out.append(g)
+    return out
+
+
 def add_local_waits(tool: str, d: str, auto_mode: bool = False):
     """Add the long waits above to a local account's files where they are
     missing, and in claude's env and permissions any key a newer ccr pins
-    (an account made by an older one lacks it). A value already there is
-    never changed, but for auto_mode (a judge is ready for this start,
-    v0.105): then disableAutoMode is taken out instead, and the next start
-    without a judge puts it back. A file it cannot read or parse is left as
-    it is (written back, it would lose what it holds); the check before a
-    start reports it."""
+    (an account made by an older one lacks it), and to its claudeMdExcludes
+    the files above. A value already there is never changed, but for
+    auto_mode (a judge is ready for this start, v0.105): then
+    disableAutoMode is taken out instead, and the next start without a judge
+    puts it back. A file it cannot read or parse is left as it is (written
+    back, it would lose what it holds); the check before a start reports it."""
     if tool == "claude":
         sj = Path(d) / "settings.json"
         try:
@@ -1207,12 +1242,17 @@ def add_local_waits(tool: str, d: str, auto_mode: bool = False):
         perm = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
         miss_perm = [k for k in LOCAL_CLAUDE_PERMS if not (auto_mode and k == "disableAutoMode") and k not in perm]
         drop = auto_mode and "disableAutoMode" in perm
-        if miss or miss_perm or drop:
+        have_md = cfg.get("claudeMdExcludes")
+        have_md = have_md if isinstance(have_md, list) else [have_md] if isinstance(have_md, str) and have_md else []
+        miss_md = [g for g in cloud_claude_md_globs() if g not in have_md]
+        if miss or miss_perm or drop or miss_md:
             cfg["env"].update({k: want[k] for k in miss})
             perm.update({k: LOCAL_CLAUDE_PERMS[k] for k in miss_perm})
             if drop:
                 perm.pop("disableAutoMode", None)
             cfg["permissions"] = perm
+            if miss_md:
+                cfg["claudeMdExcludes"] = have_md + miss_md
             sj.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         return
     ct = Path(d) / "config.toml"

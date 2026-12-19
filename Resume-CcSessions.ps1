@@ -22,7 +22,7 @@
 
 # Shown in the picker hint line; bump on every change so a stale function
 # loaded by an old tab is immediately recognizable.
-$script:CcrVersion = '0.110'
+$script:CcrVersion = '0.111'
 
 # Optional multi-account config: ccr.json next to this file (or the file named
 # by $env:CCR_CONFIG). Captured at load time - $PSScriptRoot is only set while
@@ -673,13 +673,40 @@ stream_idle_timeout_ms = $script:CcrLocalCodexIdleMs
 "@
 }
 
+# The CLAUDE.md files a local claude account skips (v0.111): the instructions
+# of this PC's cloud claude accounts. Claude Code reads an account's CLAUDE.md
+# as a project's .claude\CLAUDE.md whenever it runs below the folder that
+# holds the account's dir (for a default account in OneDrive\.claude, in any
+# folder under OneDrive). Those instructions are written for the cloud model,
+# and a local model would read them again with every request, out of a far
+# smaller context (in the case measured, 66K characters, ~14K tokens of a
+# 100K window, half the room left between compactions). claudeMdExcludes in the
+# account's settings.json skips them, and the account's rules\ with them.
+# Claude matches the file's real path in its real case (claude 2.1.335), so
+# each letter goes in as [xX] and the path matches however ccr.json spells
+# it; a dir reached through a link is matched only as written.
+function ConvertTo-CcrCaseFreeGlob([string]$Path) {
+    -join ($Path.Replace('\', '/').TrimEnd('/').ToCharArray() | ForEach-Object {
+            $lo = [char]::ToLowerInvariant($_); $up = [char]::ToUpperInvariant($_)
+            if ($lo -cne $up) { "[$lo$up]" } elseif ('()[]{}!*?+@'.Contains($_)) { '?' } else { "$_" }
+        })
+}
+function Get-CcrCloudClaudeMdGlobs {
+    @(foreach ($r in @(Get-CcrRoots claude | Where-Object { -not $_.Local -and "$($_.Path)" })) {
+            $full = [IO.Path]::GetFullPath("$($r.Path)")
+            ConvertTo-CcrCaseFreeGlob (Join-Path $full 'CLAUDE.md')
+            "$(ConvertTo-CcrCaseFreeGlob (Join-Path $full 'rules'))/**"
+        }) | Select-Object -Unique
+}
+
 # Add the long waits above to a local account's files where they are missing,
 # and in claude's env and permissions any key a newer ccr pins (an account
-# made by an older one lacks it). A value already there is never changed,
-# but for -AutoMode (a judge is ready for this start, v0.105): then
-# disableAutoMode is taken out instead, and the next start without a judge
-# puts it back. A file it cannot read or parse is left as it is (written
-# back, it would lose what it holds); the check before a start reports it.
+# made by an older one lacks it), and to its claudeMdExcludes the files above.
+# A value already there is never changed, but for -AutoMode (a judge is ready
+# for this start, v0.105): then disableAutoMode is taken out instead, and the
+# next start without a judge puts it back. A file it cannot read or parse is
+# left as it is (written back, it would lose what it holds); the check before
+# a start reports it.
 function Add-CcrLocalWaits([string]$Tool, [string]$Dir, [switch]$AutoMode) {
     if ($Tool -eq 'claude') {
         $sj = Join-Path $Dir 'settings.json'
@@ -691,10 +718,13 @@ function Add-CcrLocalWaits([string]$Tool, [string]$Dir, [switch]$AutoMode) {
         if (-not $cfg.PSObject.Properties['permissions'] -or -not $cfg.permissions) { $cfg | Add-Member -NotePropertyName permissions -NotePropertyValue ([pscustomobject]@{}) -Force }
         $missPerm = @($script:CcrLocalClaudePerms.Keys | Where-Object { -not ($AutoMode -and $_ -eq 'disableAutoMode') -and -not $cfg.permissions.PSObject.Properties[$_] })
         $drop = [bool]($AutoMode -and $cfg.permissions.PSObject.Properties['disableAutoMode'])
-        if (-not $miss.Count -and -not $missPerm.Count -and -not $drop) { return }
+        $haveMd = @(if ($cfg.PSObject.Properties['claudeMdExcludes'] -and $cfg.claudeMdExcludes) { $cfg.claudeMdExcludes })
+        $missMd = @(Get-CcrCloudClaudeMdGlobs | Where-Object { $_ -cnotin $haveMd })
+        if (-not $miss.Count -and -not $missPerm.Count -and -not $drop -and -not $missMd.Count) { return }
         foreach ($k in $miss) { $cfg.env | Add-Member -NotePropertyName $k -NotePropertyValue $want[$k] }
         foreach ($k in $missPerm) { $cfg.permissions | Add-Member -NotePropertyName $k -NotePropertyValue $script:CcrLocalClaudePerms[$k] }
         if ($drop) { $cfg.permissions.PSObject.Properties.Remove('disableAutoMode') }
+        if ($missMd.Count) { $cfg | Add-Member -NotePropertyName claudeMdExcludes -NotePropertyValue ([object[]]@($haveMd + $missMd)) -Force }
         $cfg | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $sj -Encoding utf8NoBOM
         return
     }
