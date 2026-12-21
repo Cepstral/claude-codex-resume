@@ -22,7 +22,7 @@
 
 # Shown in the picker hint line; bump on every change so a stale function
 # loaded by an old tab is immediately recognizable.
-$script:CcrVersion = '0.112'
+$script:CcrVersion = '0.113'
 
 # Optional multi-account config: ccr.json next to this file (or the file named
 # by $env:CCR_CONFIG). Captured at load time - $PSScriptRoot is only set while
@@ -3463,57 +3463,6 @@ function Format-CcrSize([long]$N) {
     if ($N -ge 1MB) { '{0:n1} MB' -f ($N / 1MB) } elseif ($N -ge 1KB) { '{0:n0} KB' -f ($N / 1KB) } else { "$N B" }
 }
 
-# Bytes on disk: the transcript, or every page of a codex thread.
-function Get-CcrSessionSize([object]$Session) {
-    $n = [long]0
-    foreach ($p in @(Get-CcrSessionParts $Session)) { try { $n += (Get-Item -LiteralPath $p).Length } catch { } }
-    $n
-}
-
-# Del / Ctrl+D on several marked rows: one confirmation for all of
-# them; returns $true on yes. The rows still open (running here, or on
-# another PC) are named apart and kept. A list longer than the screen ends
-# with "... and N more".
-function Show-CcrDeleteManyConfirm {
-    param([Parameter(Mandatory)][object[]]$Sessions, [object[]]$Kept = @())
-    $w = [Console]::WindowWidth
-    $d = [char]0x00B7
-    $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add('')
-    $lines.Add("  `e[31mDelete these $($Sessions.Count) conversations permanently?`e[39m")
-    $lines.Add('')
-    $room = [Math]::Max(3, [Console]::WindowHeight - 14)
-    $total = [long]0
-    $i = 0
-    foreach ($s in $Sessions) {
-        $n = Get-CcrSessionSize $s
-        $total += $n
-        $i++
-        if ($i -gt $room) { continue }
-        $acct = if ($s.Root) { " `e[35m$($s.Root)`e[39m" } else { '' }
-        $tail = "  $(Format-CcrCwd $s.Cwd 40) $d $(Format-CcrAge $s.LastActivity) $d $(Format-CcrSize $n)"
-        $title = $s.Title
-        $max = $w - 16 - $tail.Length - $(if ($s.Root) { $s.Root.Length + 1 } else { 0 })
-        if ($max -gt 3 -and $title.Length -gt $max) { $title = $title.Substring(0, $max - 1) + [char]0x2026 }
-        $lines.Add("    $($s.Tool.PadRight(6))$acct $d `e[1m$title`e[22m`e[2m$tail`e[22m")
-    }
-    if ($i -gt $room) { $lines.Add("    `e[2m$([char]0x2026) and $($i - $room) more`e[22m") }
-    $lines.Add('')
-    $lines.Add("    size:      $(Format-CcrSize $total) in all")
-    if ($Kept.Count) {
-        $why = ($Kept | ForEach-Object { "'$($_.Title)' ($(if ($_.RunningOn) { "on $($_.RunningOn)" } else { 'running' }))" }) -join ', '
-        $lines.Add('')
-        $lines.Add("  `e[33mkept, still open: $why - close them first`e[39m")
-    }
-    $lines.Add('')
-    $lines.Add("  `e[2mremoved from disk, no undo (codex: via 'codex delete', agy: via 'agy conversations clean')`e[22m")
-    $lines.Add('')
-    $lines.Add("  `e[31m[y]`e[39m delete $($Sessions.Count)    `e[2many other key: cancel`e[22m")
-    Write-CcrScreen $lines.ToArray()
-    $k = [Console]::ReadKey($true)
-    return ($k.KeyChar -eq 'y' -or $k.KeyChar -eq 'Y')
-}
-
 # Full-screen confirmation before deleting; returns $true when the user picked
 # yes. Runs inside the picker's alternate screen buffer. Shows what is cheaply
 # on hand: title, folder, dates, size on disk, and the last prompt (claude) or
@@ -6703,7 +6652,7 @@ function Get-CcrPickerGuide([int]$Width, [bool]$AcctMode, [bool]$LimitsOn) {
             @('Ctrl+F', 'find the window of the running conversation of the highlighted row: it comes to the front with its tab selected, and its title blinks'),
             @('Ctrl+X', 'close the running conversation of the highlighted row (it is kept)'),
             @('Ctrl+I  or  Ctrl+T', 'install or update Claude Code, Codex and the Antigravity CLI (agy) with their official installers'),
-            @('Del  or  Ctrl+D', 'delete the marked conversations, or the highlighted one, for good, after a confirmation'),
+            @('Del  or  Ctrl+D', 'delete the highlighted conversation, for good, after a confirmation: only that row, even with other rows marked'),
             @('Ctrl+G  or  F1', 'this guide'))
         , @('Signs on a row',
             @("$([char]0x25CF)  1 2 $([char]0x2026)", 'marked; a number: it opens under that account of the table on top'),
@@ -7629,25 +7578,17 @@ function Select-CcrSession {
                     if ($toOpen.Count -gt 0 -and (Confirm-CcrPickerOpen $toOpen)) { return $toOpen }
                 }
                 'Delete' {
-                    # The marked rows, or the highlighted one; rows still open are kept.
-                    $rows = @(Get-CcrPickerSelection)
-                    $kept = @($rows | Where-Object { $_.Running -or $_.RunningOn })
-                    $victims = @($rows | Where-Object { -not ($_.Running -or $_.RunningOn) })
-                    if ($rows.Count -eq 0) { }
-                    elseif ($rows.Count -eq 1 -and $kept.Count) {
-                        if ($kept[0].RunningOn) { Show-CcrNotice "ccr: '$($kept[0].Title)' is open on $($kept[0].RunningOn) - close it there first." }
-                        else { Show-CcrNotice "ccr: '$($kept[0].Title)' is running right now - close it first (Ctrl+X)." }
-                    }
-                    elseif ($victims.Count -eq 0) {
-                        Show-CcrNotice 'ccr: every marked conversation is open right now - close them first (Ctrl+X).'
-                    }
-                    elseif ($(if ($rows.Count -eq 1) { Show-CcrDeleteConfirm -Session $victims[0] } else { Show-CcrDeleteManyConfirm -Sessions $victims -Kept $kept })) {
-                        if ($WhatIfPreference) {
-                            Show-CcrNotice "WhatIf: would delete $(($victims | ForEach-Object { "'$($_.Title)'" }) -join ', ')." '33'
-                        }
-                        else {
-                            $failed = @()
-                            foreach ($victim in $victims) {
+                    # The highlighted row and nothing else, marked rows or not
+                    # (v0.113): the marks are for opening. Before, the marks
+                    # went first, and a row marked off screen was deleted in
+                    # place of the one under the cursor. The other marks stay.
+                    if ($view.Count -gt 0) {
+                        $victim = $view[$cursor]
+                        if ($victim.RunningOn) { Show-CcrNotice "ccr: '$($victim.Title)' is open on $($victim.RunningOn) - close it there first." }
+                        elseif ($victim.Running) { Show-CcrNotice "ccr: '$($victim.Title)' is running right now - close it first (Ctrl+X)." }
+                        elseif (Show-CcrDeleteConfirm -Session $victim) {
+                            if ($WhatIfPreference) { Show-CcrNotice "WhatIf: would delete '$($victim.Title)'." '33' }
+                            else {
                                 $err = $null
                                 try { $ok = Remove-CcrSessionData -Session $victim }
                                 catch { $ok = $false; $err = $_ }
@@ -7658,9 +7599,8 @@ function Select-CcrSession {
                                     $acct.Remove($key)
                                     $Sessions = @($Sessions | Where-Object { "$($_.Tool)|$($_.SessionId)" -ne $key })
                                 }
-                                else { $failed += "'$($victim.Title)'$(if ($err) { ": $err" })" }
+                                else { Show-CcrNotice "ccr: delete failed for '$($victim.Title)'$(if ($err) { ": $err" })." }
                             }
-                            if ($failed.Count) { Show-CcrNotice "ccr: delete failed for $($failed -join ', ')." }
                         }
                     }
                 }

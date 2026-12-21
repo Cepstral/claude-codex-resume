@@ -238,8 +238,13 @@ terminal never sees it, even when focused. Windows Terminal binds no F1.
 The install page is Ctrl+I on Windows as asked, plus Ctrl+T on both sides:
 fzf cannot take ctrl-i, the byte Tab sends too, so it would steal marking.
 Delete is Del or Ctrl+D on both sides (v0.84), Ctrl+D for keyboards
-without Del, and takes the marked rows (one list to confirm, the rows still
-open kept and named) or else the highlighted one (the detailed page).
+without Del, and takes the highlighted row only, marked rows or not (v0.113,
+the owner's rule after a row marked off screen was deleted in place of the
+highlighted one: "cancella sempre e solo quella selezionata"). With fzf
+older than 0.39 (`--multi`, no TabMarks) fzf prints the marked rows, never
+the highlighted one, so there the delete keys are binds, not `--expect`
+keys: each writes its name to a file, drops the marks and accepts
+(`delete_binds`).
 Terminals that tell Ctrl+Backspace from Backspace send it as ^H, and fzf
 reads ^H as `ctrl-h` (verified
 with fzf 0.74 in a pty: 0x08 -> ctrl-h, 0x7f -> bspace, ESC[3~ -> del), so

@@ -342,10 +342,11 @@ Not for a background session (it has no window) or one open on another PC.
 
 ### Delete
 
-`Del` or `Ctrl+D` **permanently deletes** the marked conversations, or the highlighted one, after a full-screen confirmation: for one row its title, folder, dates, size and the last prompt and reply; for several, one list with each row's folder, age and size, and the total. **No undo.**
+`Del` or `Ctrl+D` **permanently deletes** the highlighted conversation, after a full-screen confirmation with its title, folder, dates, size and the last prompt and reply. **No undo.**
 
+- **Only the highlighted row, never the marked ones** (0.113). Marks are for opening several conversations at once; they stay as they are. Before 0.113 `Del` took the marked rows when there were any, so a row marked off screen was deleted in place of the one under the cursor.
 - Claude: the transcript and its sidecar folder are removed. Codex: ccr runs `codex delete --force <id>` (it has already asked you; codex 0.159 refuses to ask without a terminal of its own), so Codex's catalog stays consistent.
-- Running conversations are refused; marked together with others, they are kept and named on the confirmation.
+- Running conversations are refused.
 - `Ctrl+D` is for keyboards without a `Del` key (on a Mac keyboard `fn`+`⌫` is `Del`). On Windows `Ctrl+Backspace` deletes too. On macOS / Linux it does only where the terminal sends it as `^H`, apart from `Backspace`: Terminal.app sends the same byte for both, so there it stays Backspace (and where `Backspace` itself sends `^H`, `stty erase ^H`, `Ctrl-H` stays the filter's backspace).
 
 ### Installing or updating Claude Code, Codex and agy

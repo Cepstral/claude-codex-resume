@@ -9,7 +9,7 @@ as the launch backend. Python 3.9+, stdlib only; fzf for UI.
 Keys in the picker (fzf conventions): type to fuzzy-filter, Tab marks,
 Enter opens, Ctrl-E opens with a model / effort, Ctrl-N new conversation, Ctrl-P MAP (multi-agent panel), Ctrl-A accounts, Ctrl-O open the
 marked rows under another account, Ctrl-T installs or updates claude / codex, Del (or Ctrl-D) deletes the
-marked rows or the highlighted one, Esc cancels.
+highlighted row (only that one, marks or not), Esc cancels.
 """
 import argparse
 import atexit
@@ -40,7 +40,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.112"
+VERSION = "0.113"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -3876,8 +3876,8 @@ def picker_guide(ctx, lim=None, width: int = 0) -> list:
             ("Ctrl-X", "close the running conversation of the highlighted row (it is kept)"),
             ("Ctrl-T", "install or update Claude Code, Codex and the Antigravity CLI (agy) with their official "
                        "installers"),
-            ("Del  or  Ctrl-D", "delete the marked conversations, or the highlighted one, for good, after a "
-                                "confirmation (on a Mac keyboard Del is fn+⌫)"),
+            ("Del  or  Ctrl-D", "delete the highlighted conversation, for good, after a confirmation: only that "
+                                "row, even with other rows marked (on a Mac keyboard Del is fn+⌫)"),
             ("Ctrl-G  or  F1", "this guide (F1 is fn+F1 on a Mac keyboard)"),
         ]),
         ("Signs on a row", [
@@ -4695,40 +4695,21 @@ def delete_keys() -> list:
     return ["del", "ctrl-d", "ctrl-h"]
 
 
+def delete_binds(path: str) -> list:
+    """fzf older than 0.39 marks with its own --multi, and with a row marked
+    it prints the marked rows, never the highlighted one. There the delete
+    keys are no --expect keys: each one writes its name to `path`, drops
+    the marks and accepts, so that fzf prints the highlighted row (v0.113).
+    The picker reads the key back from `path`."""
+    out = []
+    for k in delete_keys():
+        note = f"echo {k}>{_cmd_arg(path)}" if os.name == "nt" else f"printf %s {k} > {_cmd_arg(path)}"
+        out.append(f"{k}:execute-silent({note})+deselect-all+accept")
+    return out
+
+
 def fmt_size(n: int) -> str:
     return f"{n/1048576:.1f} MB" if n >= 1048576 else (f"{n//1024} KB" if n >= 1024 else f"{n} B")
-
-
-def session_size(s: Session) -> int:
-    """Bytes on disk: the transcript, or every page of a codex thread."""
-    try:
-        return sum(Path(p).stat().st_size for p in s.parts if Path(p).exists())
-    except OSError:
-        return 0
-
-
-def confirm_delete_many(victims: list, kept: list) -> bool:
-    """Del / Ctrl-D on several marked rows: one confirmation for all
-    of them. The rows still open (running here, or on another computer) are
-    named apart and kept."""
-    print(f"\n{RED}Delete these {len(victims)} conversations permanently?{RESET}\n")
-    total = 0
-    for s in victims:
-        n = session_size(s)
-        total += n
-        acct = f" {MAGENTA}{s.root}{RESET}" if s.root else ""
-        print(f"    {s.tool:<6}{acct} · {BOLD}{s.title}{RESET}  "
-              f"{DIM}{fmt_cwd(s.cwd, 40)} · {fmt_age(s.last)} · {fmt_size(n)}{RESET}")
-    print(f"\n    size:      {fmt_size(total)} in all")
-    if kept:
-        why = ", ".join(f"'{s.title}' ({'on ' + s.running_on if s.running_on else 'running'})" for s in kept)
-        print(f"\n  {YELLOW}kept, still open: {why} - close them first{RESET}")
-    print(f"\n  {DIM}removed from disk, no undo (codex: via 'codex delete', agy: via 'agy conversations clean'){RESET}")
-    if any(s.tool == "codex" and s.origin == "app" for s in victims) and not shutil.which("codex"):
-        print(f"  {YELLOW}the Codex app keeps its own copy: without the 'codex' CLI this only drops "
-              f"the transcript, the thread stays in the app{RESET}")
-    ans = ask(f"  {RED}[y]{RESET} delete {len(victims)}    {DIM}anything else: cancel{RESET} > ")
-    return bool(ans) and ans.strip().lower() == "y"
 
 
 def confirm_delete(s: Session) -> bool:
@@ -8485,6 +8466,13 @@ def main():
         # TabMarks, and fzf runs without --multi: the marked rows are those
         # with a mark, the row fzf prints is the highlighted one.
         tabs = TabMarks() if tab_marks_on() else None
+        # An older fzf: the delete keys say who they are through a file (delete_binds).
+        del_note = None
+        if not tabs:
+            del_dir = tempfile.mkdtemp(prefix="ccr-del-")
+            atexit.register(shutil.rmtree, del_dir, True)
+            _EXIT_DIRS.append(del_dir)
+            del_note = os.path.join(del_dir, "key")
         typed = {}
         restart = False
         while not restart:
@@ -8496,11 +8484,12 @@ def main():
             lim.header = lambda: picker_hint(ctx, note, lim)
             lim.port = free_port() if lim.pending and fzf_version() >= (0, 45) else 0
             res = run_fzf(rows, picker_hint(ctx, upd_note, lim), query=query, multi=not tabs,
-                          expect=delete_keys() + ["ctrl-n", "ctrl-p", "ctrl-a", "ctrl-k", "ctrl-j", "ctrl-x", "ctrl-e",
-                                                  "ctrl-t", "ctrl-l", "ctrl-g", "f1", "ctrl-f", "ctrl-y", "f5",
-                                                  "ctrl-s"]
+                          expect=(delete_keys() if tabs else [])
+                          + ["ctrl-n", "ctrl-p", "ctrl-a", "ctrl-k", "ctrl-j", "ctrl-x", "ctrl-e",
+                             "ctrl-t", "ctrl-l", "ctrl-g", "f1", "ctrl-f", "ctrl-y", "f5", "ctrl-s"]
                           + ([] if tabs else ["ctrl-o"]),
-                          listen=lim.port, binds=([tabs.bind()] if tabs else []) + esc_bind(), track=bool(tabs),
+                          listen=lim.port, binds=([tabs.bind()] if tabs else delete_binds(del_note)) + esc_bind(),
+                          track=bool(tabs),
                           info_cmd=tabs.info_cmd() if tabs else None, state=typed)
             lim.port = 0
             if res is None:
@@ -8511,6 +8500,13 @@ def main():
             # as in the PowerShell picker.
             query = typed.get("query", query)
             key, ids = res
+            if del_note and not key:
+                # An older fzf: was it a delete key (delete_binds) rather than Enter?
+                try:
+                    key = Path(del_note).read_text(encoding="utf-8").strip()
+                    os.remove(del_note)
+                except OSError:
+                    pass
             picked = [index[i] for i in ids if i in index]
             # The highlighted row, for the keys that act on one row (Ctrl-F,
             # Ctrl-X, Ctrl-J); without --multi fzf prints just that one.
@@ -8640,45 +8636,37 @@ def main():
                             pause("(Enter to continue)")
                 continue
             if key in ("del", "ctrl-d", "ctrl-h"):
-                # Del, Ctrl-D, or Ctrl-Backspace (^H, fzf's ctrl-h): the marked
-                # rows, or the highlighted one. Rows still open are kept.
-                if not picked:
+                # Del, Ctrl-D, or Ctrl-Backspace (^H, fzf's ctrl-h): the
+                # highlighted row and nothing else, marked rows or not
+                # (v0.113): the marks are for opening. Before, the marks went
+                # first, and a row marked off screen was deleted in place of
+                # the one under the cursor. The other marks stay.
+                if not here:
                     continue
-                kept = [x for x in picked if x.running or x.running_on]
-                victims = [x for x in picked if x not in kept]
-                if len(picked) == 1 and kept:
-                    v = kept[0]
+                v = here[0]
+                if v.running_on or v.running:
                     print(f"ccr: '{v.title}' is open on {v.running_on} - close it there first." if v.running_on
                           else f"ccr: '{v.title}' is running right now - close it first (Ctrl-X).")
                     pause("(Enter to continue)")
                     continue
-                if not victims:
-                    print("ccr: every marked conversation is open right now - close them first (Ctrl-X).")
-                    pause("(Enter to continue)")
-                    continue
-                if confirm_delete(victims[0]) if len(picked) == 1 else confirm_delete_many(victims, kept):
-                    failed = []
-                    for v in victims:
-                        if a.dry_run:
-                            print(f"dry-run: would delete '{v.title}'")
-                            continue
-                        err = None
-                        try:
-                            ok = remove_session_data(v)
-                        except Exception as e:
-                            ok, err = False, e
-                            print(f"ccr: delete of '{v.title}' failed: {e}", file=sys.stderr)
-                        log("delete", "done" if ok else "failed", s=v, err=err)
-                        if ok:
-                            sessions = [s for s in sessions if s.key != v.key]
-                            if tabs:
-                                tabs.targets.pop(v.key, None)
-                        else:
-                            failed.append(v)
-                    if failed:
-                        print(f"ccr: could not delete {', '.join(repr(v.title) for v in failed)}.", file=sys.stderr)
+                if confirm_delete(v):
+                    if a.dry_run:
+                        print(f"dry-run: would delete '{v.title}'")
                         pause("(Enter to continue)")
-                    elif a.dry_run:
+                        continue
+                    err = None
+                    try:
+                        ok = remove_session_data(v)
+                    except Exception as e:
+                        ok, err = False, e
+                        print(f"ccr: delete of '{v.title}' failed: {e}", file=sys.stderr)
+                    log("delete", "done" if ok else "failed", s=v, err=err)
+                    if ok:
+                        sessions = [s for s in sessions if s.key != v.key]
+                        if tabs:
+                            tabs.targets.pop(v.key, None)
+                    else:
+                        print(f"ccr: could not delete '{v.title}'.", file=sys.stderr)
                         pause("(Enter to continue)")
                 continue
             if key == "ctrl-e":
