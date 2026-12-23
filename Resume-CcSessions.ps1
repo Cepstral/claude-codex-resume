@@ -22,7 +22,7 @@
 
 # Shown in the picker hint line; bump on every change so a stale function
 # loaded by an old tab is immediately recognizable.
-$script:CcrVersion = '0.113'
+$script:CcrVersion = '0.114'
 
 # Optional multi-account config: ccr.json next to this file (or the file named
 # by $env:CCR_CONFIG). Captured at load time - $PSScriptRoot is only set while
@@ -1705,7 +1705,7 @@ function Add-CcrAccount {
         $var = if ($t -eq 'claude') { 'CLAUDE_CONFIG_DIR' } else { 'CODEX_HOME' }
         $prev = [System.Environment]::GetEnvironmentVariable($var)
         [System.Environment]::SetEnvironmentVariable($var, $dir)
-        try { if ($t -eq 'claude') { & claude auth login } else { & codex login } }
+        try { if ($t -eq 'claude') { & claude auth login } else { Stop-CcrCodexDaemon $dir; & codex login } }
         finally { [System.Environment]::SetEnvironmentVariable($var, $prev) }
     }
     Write-Host ''
@@ -1715,6 +1715,27 @@ function Add-CcrAccount {
 # The credentials file the tool keeps in its dir.
 function Test-CcrHasLogin([string]$Tool, [string]$RootPath) {
     Test-Path -LiteralPath (Join-Path $RootPath $(if ($Tool -eq 'claude') { '.credentials.json' } else { 'auth.json' }))
+}
+
+# Stop codex's daemon of one account, before a login there (v0.114). Codex
+# keeps one background app-server per CODEX_HOME; it outlives the
+# conversations and holds the login it started with. After a logout and a
+# login it answered every conversation of the account, new ones too, with
+# "you have since logged out or signed in to another account". Codex starts
+# a new one with the next conversation. Best effort: a codex too old to have
+# a daemon has no such dir, and a daemon that does not stop gets a warning.
+function Stop-CcrCodexDaemon([string]$RootPath) {
+    if (-not (Test-Path -LiteralPath (Join-Path $RootPath 'app-server-daemon'))) { return }
+    $prev = $env:CODEX_HOME
+    $env:CODEX_HOME = $RootPath
+    $out = @(); $code = -1; $failed = $null
+    try { $out = @(& codex app-server daemon stop 2>&1 | ForEach-Object { "$_" }); $code = $LASTEXITCODE }
+    catch { $failed = $_ }
+    finally { $env:CODEX_HOME = $prev }
+    $status = if (($out -join "`n") -match '"status"\s*:\s*"(\w+)"') { $Matches[1] } else { '' }
+    Write-CcrLog account daemon-stop @{ code = $code; status = $status } -Err $failed
+    if ($status -eq 'stopped') { Write-Host "ccr: stopped codex's background server of this account - it held the login of before" -ForegroundColor DarkGray }
+    elseif ($code -ne 0) { Write-Warning "ccr: codex's background server of $RootPath did not stop. If codex then says you 'signed in to another account', close codex and run: `$env:CODEX_HOME='$RootPath'; codex app-server daemon stop" }
 }
 
 # Log an account in again, with the same login or another one (v0.108):
@@ -1741,7 +1762,7 @@ function Reset-CcrLogin {
     [System.Environment]::SetEnvironmentVariable($var, $root.Path)
     try {
         if ($Tool -eq 'claude') { if ($had -or $was) { & claude auth logout }; & claude auth login }
-        else { if ($had) { & codex logout }; & codex login }
+        else { Stop-CcrCodexDaemon $root.Path; if ($had) { & codex logout }; & codex login }
     }
     finally { [System.Environment]::SetEnvironmentVariable($var, $prev) }
     Write-Host ''
@@ -3753,6 +3774,12 @@ function Show-CcrAccountPage {
                         $had = $who -or (Test-CcrHasLogin $r.Tool $r.Path)
                         $state = if ($who) { "is logged in here as $who" } elseif ($had) { 'holds a login' } else { 'holds no login' }
                         $runs = if ($had) { "'$out' and then '$cmd'" } else { "'$cmd'" }
+                        # The daemon (v0.114) also serves a conversation
+                        # just started, which ccr cannot tell is running.
+                        $daemon = if ($r.Tool -eq 'codex') {
+                            @("  It also stops codex's background server of this account, which would keep",
+                                '  the old login: close a conversation just started here first, ccr cannot see it.')
+                        }
                         Write-CcrScreen @(
                             "`e[1mLog in again`e[22m",
                             '',
@@ -3761,7 +3788,8 @@ function Show-CcrAccountPage {
                             "  The dir $state. ccr runs $runs",
                             '  inside it: sign in with the same login or another one. Its conversations and',
                             '  settings stay where they are. Refused while one of its conversations is',
-                            "  running on this PC: that $($r.Tool) would write the old login back.",
+                            "  running on this PC: that $($r.Tool) would write the old login back."
+                            $daemon
                             '',
                             "  `e[32m[y]`e[39m log in again    `e[2many other key: cancel`e[22m")
                         $c = [Console]::ReadKey($true)
@@ -7938,7 +7966,8 @@ function Resume-CcSessions {
         on this PC" until then; ccr -AddAccount <label> does the same from
         the command line); on an account already logged in here, the
         default one included, L logs it in again (v0.108): the tool's
-        logout, then its login, with the same login or another one. X turns
+        logout, then its login, with the same login or another one (codex:
+        its background server is stopped first, v0.114). X turns
         multi-account mode off (every session goes to the default account).
         While multi-account mode is on, the picker's Tab cycles the
         account a row opens under: its own (green dot = plain open), then

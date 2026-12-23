@@ -40,7 +40,7 @@ from pathlib import Path
 
 # Shown in the picker hint line; bumped together with $script:CcrVersion in
 # Resume-CcSessions.ps1 - the two scripts move in lockstep.
-VERSION = "0.113"
+VERSION = "0.114"
 UUID_IN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_RE = re.compile("^" + UUID_IN + "$")
 # Ctrl-Y on a codex row: stands for the copy's id in the resume command until
@@ -2036,6 +2036,8 @@ def add_account(label: str, tool: str = "all", copy: bool = False):
                else "configured but not logged in here; " if known else "")
         print(f"{YELLOW}ccr: {t} account '{label}' -> {d}  - {why}starting the {t} login flow in that dir{RESET}")
         argv = ["claude", "auth", "login"] if t == "claude" else ["codex", "login"]
+        if t == "codex":
+            stop_codex_daemon(d)
         try:
             subprocess.run(argv, env=tool_env(t, d))
         except OSError as e:
@@ -2048,6 +2050,34 @@ def has_login(tool: str, path: str) -> bool:
     """The credentials file the tool keeps in its dir (claude on macOS keeps
     it in the Keychain instead: quick_identity covers that case)."""
     return (Path(path) / (".credentials.json" if tool == "claude" else "auth.json")).exists()
+
+
+def stop_codex_daemon(path: str):
+    """Stop codex's daemon of one account, before a login there (v0.114).
+    Codex keeps one background app-server per CODEX_HOME; it outlives the
+    conversations and holds the login it started with. After a logout and a
+    login it answered every conversation of the account, new ones too, with
+    "you have since logged out or signed in to another account". Codex starts
+    a new one with the next conversation. Best effort: a codex too old to
+    have a daemon has no such dir, and one that does not stop gets a warning."""
+    if not os.path.isdir(os.path.join(path, "app-server-daemon")):
+        return
+    code, status, failed = -1, "", None
+    try:
+        r = subprocess.run(["codex", "app-server", "daemon", "stop"], env=tool_env("codex", path),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           stdin=subprocess.DEVNULL)
+        code = r.returncode
+        m = re.search(r'"status"\s*:\s*"(\w+)"', r.stdout or "")
+        status = m.group(1) if m else ""
+    except OSError as e:
+        failed = e
+    log("account", "daemon-stop", {"code": code, "status": status}, err=failed)
+    if status == "stopped":
+        print(f"{DIM}ccr: stopped codex's background server of this account - it held the login of before{RESET}")
+    elif code != 0:
+        print(f"ccr: codex's background server of {path} did not stop. If codex then says you 'signed in to another "
+              f"account', close codex and run: CODEX_HOME='{path}' codex app-server daemon stop", file=sys.stderr)
 
 
 def relogin_account(label: str, tool: str):
@@ -2073,6 +2103,7 @@ def relogin_account(label: str, tool: str):
         steps = ([["claude", "auth", "logout"]] if had or was else []) + [["claude", "auth", "login"]]
     else:
         steps = ([["codex", "logout"]] if had else []) + [["codex", "login"]]
+        stop_codex_daemon(root.path)
     for argv in steps:
         try:
             subprocess.run(argv, env=tool_env(tool, root.path))
@@ -4129,7 +4160,13 @@ def account_page(ctx: Ctx, dry: bool):
             print(f"  The dir {state}. ccr runs {runs}")
             print("  inside it: sign in with the same login or another one. Its conversations and")
             print("  settings stay where they are. Refused while one of its conversations is")
-            print(f"  running on this computer: that {t} would write the old login back.\n")
+            print(f"  running on this computer: that {t} would write the old login back.")
+            if t == "codex":
+                # The daemon (v0.114) also serves a conversation just
+                # started, which ccr cannot tell is running.
+                print("  It also stops codex's background server of this account, which would keep")
+                print("  the old login: close a conversation just started here first, ccr cannot see it.")
+            print()
             ans = ask(f"  {GREEN}[y]{RESET} log in again    {DIM}anything else: cancel{RESET} > ")
             return {"action": "relogin", "tool": t, "label": r.label} if ans and ans.strip().lower() == "y" else None
         # Log in on this PC: an account added elsewhere (synced ccr.json)

@@ -257,6 +257,16 @@ as D+Ctrl; Ctrl+Backspace stays as an extra where the terminal sends ^H.
 The PowerShell picker takes D, Backspace or H with Ctrl; pwsh on macOS gets
 ^H as one of them (pty).
 
+Before any `codex login` ccr stops that account's daemon (v0.114,
+Stop-CcrCodexDaemon / stop_codex_daemon). Codex keeps one background
+app-server per CODEX_HOME, which outlives the conversations and holds the
+login it started with: on 2026-12-15 an account logged in again twice kept
+answering "you have since logged out or signed in to another account", new
+conversations too, from a daemon started an hour before. `codex logout` and
+`codex login` do not touch it, `codex login status` reads the file and says
+all is well, and `codex app-server daemon stop` exits 0 with
+`"status":"notRunning"` when there is none (verified with codex 0.179).
+
 Known asymmetries (2026-09-17): `ccr.py` has Codex desktop-app support
 (`codex app` rows, deeplinks, `--terminal`) and a `+ new folder` entry on
 Ctrl-N that the PowerShell script does not have yet. The PowerShell picker

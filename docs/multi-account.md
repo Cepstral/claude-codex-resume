@@ -67,7 +67,11 @@ files (`.claude.json` / `auth.json`), so the page opens instantly. `Enter` and `
   `codex logout`) and then its login inside the dir, so you can sign in with the same login or
   another one. Its conversations and settings stay. Refused while one of its conversations is
   running on this PC: a running claude or codex refreshes its token and would write the old login
-  back. Until v0.107, `L` on such an account said it would run the login and then skipped it
+  back. For Codex, ccr first stops the account's background server (`codex app-server daemon stop`,
+  v0.114): it outlives the conversations and holds the login it started with, so until v0.113 every
+  conversation opened after a new login could answer "you have since logged out or signed in to
+  another account". Codex starts it again with the next conversation. A conversation started new
+  and never resumed does not show as running: close it first. Until v0.107, `L` on such an account said it would run the login and then skipped it
   ("no login needed").
 - `Del` removes the highlighted account: every session it holds **moves to the `default`
   account** of that tool and keeps working there; the dir and its login stay on disk, ccr just
